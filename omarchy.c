@@ -43,17 +43,22 @@ static bool ours(const char *picture) { const size_t n = strlen(stills); return 
 static int setting = -1;
 static bool wishes;
 static char wish[sizeof still.path];       // the wallpaper to set, or nothing for the next one of the theme
+static char coming[4][sizeof wish];        // what the commands are bringing, the oldest first: it may come after they end
+static int comings;
+static void forget(int n) { comings -= n; memmove(coming, coming + n, (size_t)comings * sizeof *coming); }
 static void set_wish(int done) {
     if (done >= 0) { unwatch(done); close(done); }
     setting = -1;
     if (!wishes) return;
     wishes = false;
+    if (comings == 4) forget(1);
+    strcpy(coming[comings++], wish);
     const char *const set[] = {"omarchy-theme-bg-set", wish, NULL}, *const next[] = {"omarchy-theme-bg-next", NULL};
     setting = run_command(*wish ? set : next);
     if (setting >= 0) watch(setting, set_wish);
 }
 static void set_wallpaper(const char *picture) {
-    strcpy(wish, picture);
+    if (!realpath(picture, wish)) strcpy(wish, picture);     // as Omarchy will write it
     wishes = true;
     if (setting < 0) set_wish(-1);
 }
@@ -79,12 +84,12 @@ static void give_back(void) {
     snprintf(name, sizeof name, "previous-%s", theme);
     read_line(picture, sizeof picture, stills, name);
     if (access(picture, R_OK)) *picture = 0;
-    else strcpy(seen, picture);
     set_wallpaper(picture);
 }
 
 static void look(int) {
     if (setting >= 0) { ring(looking, 1200); return; }     // we are changing it ourselves: what is there now is about to go
+    comings = 0;
     char picture[PATH_MAX], name[sizeof theme];
     read_wallpaper(picture);
     read_line(name, sizeof name, current, "theme.name");
@@ -104,6 +109,26 @@ static void look(int) {
     control_tell();
 }
 
+// Whether we brought this one. Those before it have come too, or never will.
+static bool came(const char *picture) {
+    for (int i = 0; i < comings; i++)
+        if (*coming[i] ? !strcmp(coming[i], picture) : !ours(picture)) { forget(i + 1); return true; }
+    return false;
+}
+// Somebody may choose another wallpaper while one of ours is on its way, which would take its place in turn. Theirs comes
+// back after it.
+static void make_way(void) {
+    char picture[PATH_MAX], name[sizeof theme];
+    read_wallpaper(picture);
+    read_line(name, sizeof name, current, "theme.name");
+    if (!*picture || strcmp(name, theme)) return;            // a theme brings its own
+    if (came(picture)) strcpy(seen, picture);
+    if (ours(picture) || !strcmp(picture, seen) || !(wishes || comings)) return;
+    strcpy(seen, picture);
+    shows = false;
+    set_wallpaper(picture);
+}
+
 static void moved(int fd) {
     alignas(struct inotify_event) char text[4096];
     for (ssize_t n; (n = read(fd, text, sizeof text)) > 0;)
@@ -111,7 +136,7 @@ static void moved(int fd) {
             if (!e->len) continue;
             // Omarchy writes the name of a theme first, and brings its wallpaper later: some seconds on a busy machine.
             if (!strcmp(e->name, "theme.name")) ring(looking, 6000);
-            if (!strcmp(e->name, "background")) ring(looking, 1200);
+            if (!strcmp(e->name, "background")) { make_way(); ring(looking, 1200); }
         }
 }
 
@@ -138,7 +163,7 @@ static void publish_still(int) {
     read_wallpaper(picture);
     // Meanwhile, somebody may have turned the vivarium off or chosen another wallpaper: look() is about to know.
     if (still.good && shows && !strcmp(picture, still.over)) set_wallpaper(still.path);
-    else if (strcmp(picture, still.path)) unlink(still.path);
+    else if (!shows && strcmp(picture, still.path)) unlink(still.path);       // awake, another theme may come back to it
 }
 void omarchy_take_still(unsigned char *pixels, int w, int h) {
     wants_still = false;

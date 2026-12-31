@@ -44,6 +44,7 @@ typedef struct {
     int w, h;                        // in points
     int px, py;                      // in pixels of the picture
     unsigned drawn;                  // the last request that it shows
+    enum { NONE, AROUND, ALL } takes;        // which hands, the mouse and the fingers, instead of leaving them to the desktop below
 } Screen;
 
 static struct wl_display *display;
@@ -53,6 +54,7 @@ static struct wp_viewporter *viewporter;
 static struct zxdg_output_manager_v1 *places;
 static struct wl_seat *seat;
 static struct wl_pointer *pointer;
+static struct wl_touch *touch;       // only with a screen that feels fingers
 static struct wp_cursor_shape_manager_v1 *shapes;
 static Screen *screens[SCREENS];     // the first one gives its size to the desktop
 static int screen_count;
@@ -61,9 +63,9 @@ static EGLConfig config;
 static EGLContext gl;
 static int wake = -1;                // where a signal asks to leave
 static int resting;                  // timer: gives the memory back once nothing moves
-static unsigned wanted = 1;          // counts the requests: a screen that is busy or hidden catches up later
-static bool drawing, digging;
-static int64_t started;
+static unsigned wanted = 1, taken;   // counts the requests, and those that this frame answers: a screen that is busy or hidden catches up later
+static int64_t started, touched;     // the last frame, the last sign of a finger
+static struct { int x, y; int64_t moved; } mouse = {-10000, -10000, 0};      // over all the screens, and its last move
 static struct { bool on; int frames; int64_t since, thinking; double simulation; } stats;
 
 void request_frame(void) { wanted++; }
@@ -72,6 +74,25 @@ static int64_t now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * SECOND + t.tv_nsec;
+}
+
+// A button of the mouse, or a finger, on the wallpaper. A finger has a screen, and its place there in points. It keeps them
+// once it is gone, until the mouse moves.
+static struct { bool down, digging, fresh, given; const Screen *finger; int32_t id; float x, y; } press;
+static void press_on(const Screen *finger, bool digging) {
+    press.finger = finger;
+    press.digging = digging;
+    press.down = press.fresh = true;
+    request_frame();
+}
+static void press_off(void) { press.down = false; request_frame(); }
+static void press_forget(void) { press.down = press.fresh = false; press.finger = NULL; }
+// Whether it is down for this frame. One that is too quick for the frames still gets one, and two in a row stay apart.
+static bool pressed(void) {
+    press.given = press.fresh ? !press.given : press.down;
+    if (press.given) press.fresh = false;
+    if (press.fresh || press.given != press.down) request_frame();
+    return press.given;
 }
 
 static void quit(int) {
@@ -108,6 +129,7 @@ static void measure(Screen *s) {
 }
 
 static void hide(Screen *s) {
+    if (press.finger == s) press_forget();
     if (s->shown) wl_callback_destroy(s->shown);
     if (s->egl) {
         eglMakeCurrent(egl, s->egl, s->egl, gl);
@@ -123,11 +145,20 @@ static void hide(Screen *s) {
     s->w = s->h = 0;
 }
 
-// Clicks go through to the desktop below, except to draw walls.
-static void let_clicks_through(Screen *s) {
-    struct wl_region *none = wl_compositor_create_region(compositor);
-    wl_surface_set_input_region(s->surface, (int)settings.tool == DRAW ? NULL : none);
-    wl_region_destroy(none);
+// The mouse goes through to the desktop below, except to draw and erase walls. A surface can't take the fingers alone: for the
+// other tools, on a screen that feels them, it takes both once the mouse rests, but not where it rests. So a double click still
+// finds the desktop.
+static bool walls(void) { return (int)settings.tool == DRAW || (int)settings.tool == ERASE; }
+static void take_hands(Screen *s) {
+    const bool fingers = touch && (int)settings.tool != NOTHING && !settings.paused && now() - mouse.moved > SECOND;
+    const int takes = walls() ? ALL : !fingers ? NONE : mouse.moved > touched ? AROUND : ALL;
+    if (takes == (int)s->takes) return;
+    s->takes = takes;
+    struct wl_region *hands = wl_compositor_create_region(compositor);
+    if (takes != NONE) wl_region_add(hands, 0, 0, INT32_MAX, INT32_MAX);
+    if (takes == AROUND) wl_region_subtract(hands, mouse.x - s->x - 16, mouse.y - s->y - 16, 32, 32);
+    wl_surface_set_input_region(s->surface, hands);
+    wl_region_destroy(hands);
 }
 
 // The first screen gives its shape to the world, and the others show the middle of it. After one on its side, the creatures
@@ -164,7 +195,8 @@ static void show(Screen *s) {
     static const struct zwlr_layer_surface_v1_listener on_layer = {configure, closed};
     s->surface = wl_compositor_create_surface(compositor);
     s->viewport = wp_viewporter_get_viewport(viewporter, s->surface);
-    let_clicks_through(s);
+    s->takes = ALL;                  // as any new surface
+    take_hands(s);
     s->layer = zwlr_layer_shell_v1_get_layer_surface(shell, s->surface, s->output, ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND, "vivarium");
     zwlr_layer_surface_v1_set_anchor(s->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
                                                ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
@@ -198,26 +230,54 @@ static void place_done(void *, struct zxdg_output_v1 *) {}
 static void place_text(void *, struct zxdg_output_v1 *, const char *) {}
 static const struct zxdg_output_v1_listener on_place = {place_position, place_size, place_done, place_text, place_text};
 
-// Hyprland gives the pointer to this surface only while walls are drawn.
 static void pointer_enter(void *, struct wl_pointer *p, uint32_t serial, struct wl_surface *, wl_fixed_t, wl_fixed_t) {
     if (!shapes) return;
     struct wp_cursor_shape_device_v1 *shape = wp_cursor_shape_manager_v1_get_pointer(shapes, p);
-    wp_cursor_shape_device_v1_set_shape(shape, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR);
+    wp_cursor_shape_device_v1_set_shape(shape, serial, walls() ? WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
     wp_cursor_shape_device_v1_destroy(shape);
 }
-static void pointer_leave(void *, struct wl_pointer *, uint32_t, struct wl_surface *) { drawing = digging = false; request_frame(); }
-static void pointer_motion(void *, struct wl_pointer *, uint32_t, wl_fixed_t, wl_fixed_t) { if (drawing || digging) request_frame(); }
+static void pointer_leave(void *, struct wl_pointer *, uint32_t, struct wl_surface *) { if (!press.finger) press_off(); }
+static void pointer_motion(void *, struct wl_pointer *, uint32_t, wl_fixed_t, wl_fixed_t) { if (press.down) request_frame(); }
 static void pointer_button(void *, struct wl_pointer *, uint32_t, uint32_t, uint32_t button, uint32_t state) {
-    const bool down = state == WL_POINTER_BUTTON_STATE_PRESSED;
-    if (button == BTN_LEFT) { drawing = down; digging = false; }
-    if (button == BTN_RIGHT) { digging = down; drawing = false; }
-    request_frame();
+    if (!walls()) { mouse.moved = now(); return; }       // it was for the desktop, which gets the next ones once the mouse has moved
+    if (button != BTN_LEFT && button != BTN_RIGHT) return;
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) press_on(NULL, button == BTN_RIGHT);
+    else press_off();
 }
 static void pointer_axis(void *, struct wl_pointer *, uint32_t, uint32_t, wl_fixed_t) {}
+
+// One finger has the hand at a time, the first to land. Hyprland never makes a mouse of it. A finger has the smallest number that is
+// free. When another one touches something else, Hyprland may not say that ours has gone: the next finger alone, number 0, takes its place.
+static void touch_motion(void *, struct wl_touch *, uint32_t, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    if (!press.down || !press.finger || press.id != id) return;
+    press.x = (float)wl_fixed_to_double(x); press.y = (float)wl_fixed_to_double(y);
+    touched = now();
+    request_frame();
+}
+static void touch_down(void *, struct wl_touch *t, uint32_t, uint32_t time, struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    if (press.down && press.finger && press.id < id) return;
+    for (int i = 0; i < screen_count; i++) {
+        if (!surface || screens[i]->surface != surface) continue;
+        press_on(screens[i], false);
+        press.id = id;
+        touch_motion(NULL, t, time, id, x, y);
+    }
+}
+static void touch_up(void *, struct wl_touch *, uint32_t, uint32_t, int32_t id) {
+    if (!press.finger || press.id != id) return;
+    touched = now();
+    press_off();
+}
+static void touch_frame(void *, struct wl_touch *) {}
+static void touch_cancel(void *, struct wl_touch *) { if (press.finger) press_off(); }
+
 static void seat_abilities(void *, struct wl_seat *s, uint32_t able) {
     static const struct wl_pointer_listener on_pointer = {.enter = pointer_enter, .leave = pointer_leave, .motion = pointer_motion, .button = pointer_button, .axis = pointer_axis};
+    static const struct wl_touch_listener on_touch = {.down = touch_down, .up = touch_up, .motion = touch_motion, .frame = touch_frame, .cancel = touch_cancel};
     if ((able & WL_SEAT_CAPABILITY_POINTER) && !pointer) wl_pointer_add_listener(pointer = wl_seat_get_pointer(s), &on_pointer, NULL);
-    if (!(able & WL_SEAT_CAPABILITY_POINTER) && pointer) { wl_pointer_destroy(pointer); pointer = NULL; drawing = digging = false; }
+    if (!(able & WL_SEAT_CAPABILITY_POINTER) && pointer) { wl_pointer_destroy(pointer); pointer = NULL; if (!press.finger) press_off(); }
+    if ((able & WL_SEAT_CAPABILITY_TOUCH) && !touch) wl_touch_add_listener(touch = wl_seat_get_touch(s), &on_touch, NULL);
+    if (!(able & WL_SEAT_CAPABILITY_TOUCH) && touch) { wl_touch_destroy(touch); touch = NULL; if (press.finger) press_off(); }
 }
 static const struct wl_seat_listener on_seat = {.capabilities = seat_abilities};
 
@@ -271,14 +331,13 @@ void set_space(const char *screen, Space space) {
 }
 
 void screens_changed(void) {
-    static bool draws;
-    const bool drew = draws;
-    draws = (int)settings.tool == DRAW;
+    static float tool;
+    if (tool != settings.tool) press_forget();
+    tool = settings.tool;
     for (int i = 0; i < screen_count; i++) {
         Screen *s = screens[i];
         if (omarchy_shows() && !s->surface && s->real_w) show(s);
         else if (!omarchy_shows() && s->surface) hide(s);
-        else if (s->surface && draws != drew) { let_clicks_through(s); drawing = digging = false; request_frame(); }
     }
 }
 
@@ -362,22 +421,32 @@ static int64_t pace(const Screen *s) {
     return (n < 1 ? 1 : n) * s->period;
 }
 
-// Where the pointer is on the desktop, in points from the bottom left. Far away when it isn't known.
-static void find_pointer(float *x, float *y) {
-    *x = *y = -1e4f;
-    static int px = -10000, py = -10000;     // Hyprland may be too busy to answer: the mouse rests where it was
-    hypr_pointer(&px, &py);
+// Where the mouse or the finger is on the desktop, in points from the bottom left, and whether it presses. Far away when there
+// is nobody.
+typedef struct { float x, y; bool pressed; } Hand;
+static Hand find_hand(void) {
+    const int from_x = mouse.x, from_y = mouse.y;
+    hypr_pointer(&mouse.x, &mouse.y);        // too busy to answer: the mouse rests where it was
+    // The mouse takes over from the finger, unless it only shakes with the desk under it, or had moved before the finger landed.
+    const bool shakes = (press.down && press.finger) || now() - touched < SECOND / 2;
+    if (abs(mouse.x - from_x) + abs(mouse.y - from_y) > (shakes ? 8 : 0)) {
+        mouse.moved = now();
+        if (press.finger && !press.fresh) press_forget();
+    }
+    Hand hand = {-1e4f, -1e4f, pressed()};
     for (int i = 0; i < screen_count; i++) {
         const Screen *s = screens[i];
-        if (!s->w || px < s->x || py < s->y || px >= s->x + s->w || py >= s->y + s->h) continue;
+        const float x = press.finger ? press.x : (float)(mouse.x - s->x), y = press.finger ? press.y : (float)(mouse.y - s->y);
+        if (press.finger ? !hand.pressed || s != press.finger : x < 0 || y < 0 || x >= (float)s->w || y >= (float)s->h) continue;
         const Part p = part(s);
-        *x = p.x + (float)(px - s->x) / p.fit;
-        *y = (float)screens[0]->h - p.y - (float)(py - s->y) / p.fit;
-        return;
+        hand.x = p.x + x / p.fit;
+        hand.y = (float)screens[0]->h - p.y - y / p.fit;
+        break;
     }
+    return hand;
 }
 
-int viv_wait(float *frame, size_t n, int idle) {
+int viv_wait(uint64_t, float *frame, size_t n, int idle) {
     for (int64_t wait = 0;;) {
         pump(wait);
         wait = -1;
@@ -396,10 +465,10 @@ int viv_wait(float *frame, size_t n, int idle) {
         if (t < next) { wait = next - t; continue; }
         started = t - next < pace(s) ? next : t;
         ring(resting, 5000);                     // not on short pauses, nor while walls are drawn
-        float x, y;
-        find_pointer(&x, &y);
+        taken = wanted;
+        const Hand hand = find_hand();           // may ask for another frame
         const Actions actions = control_take_actions();
-        const float all[] = {x, y, drawing, digging, (float)s->w, (float)s->h, settings.paused ? 0 : settings.speed, (float)settings.species,
+        const float all[] = {hand.x, hand.y, hand.pressed && !press.digging, hand.pressed && press.digging, (float)s->w, (float)s->h, settings.paused ? 0 : settings.speed, (float)settings.species,
                              settings.crowd, settings.tall, settings.ground, settings.tool, settings.scene, settings.mood, settings.dim,
                              actions.renew, actions.wipe, (float)actions.checked};
         if (n != sizeof all / sizeof *all) abort();        // main.blood reads another list than this one
@@ -441,8 +510,9 @@ void viv_draw(const float *drops, size_t floats, float unit, float margin, float
             omarchy_take_still(render_picture(s->px, s->py, still), s->px, s->py);
         }
         render_liquid(&s->glass, s->px, s->py, view);
+        take_hands(s);                           // sent with the picture
         wl_callback_add_listener(s->shown = wl_surface_frame(s->surface), &on_shown, s);
-        s->drawn = wanted;
+        s->drawn = taken;
         if (eglSwapBuffers(egl, s->egl)) continue;
         // Nothing was sent, so the compositor won't ask for another picture.
         wl_callback_destroy(s->shown);

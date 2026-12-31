@@ -56,7 +56,7 @@ ok "without a picture left behind" no picture_left
 vivarium on
 ok "started by hand, it stays out of the next session" no at_login
 systemctl --user -q enable "$unit"
-ok "your settings haven't changed" test "$(cat "$settings")" = "${kept/\"tool\":3/\"tool\":0}"      # it never starts with walls to draw
+ok "your settings haven't changed" test "$(cat "$settings")" = "${kept/\"tool\":[36]/\"tool\":0}"      # it never starts on the walls
 ok "and here it is again" stays pictured
 vivarium set '{"paused": false}' > /dev/null       # on battery it rests, and sees too late that the bar has moved
 edge=$(omarchy bar position) first=$(readlink "$current")

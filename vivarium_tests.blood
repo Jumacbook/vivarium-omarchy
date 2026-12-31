@@ -372,6 +372,72 @@ test "digging opens a wall again" {
     assert !w.ground.any
 }
 
+/// A frame of a desktop of 1000 by 500 points, with a finger or the left button down at (x, y), or only the mouse.
+fn poke(mut w: World, mut hand: Hand, tool: u64, x: f32, y: f32, pressed: bool) -> bool {
+    let settings = USUAL
+    settings.tool = tool
+    let lens = Lens { width: 1000.0, height: 500.0, tall: settings.tall, still: 0 }
+    touch(mut w, mut hand, lens, Frame { x, y, pressed, digging: false, width: 1000.0, height: 500.0, settings, renew: false, wipe: false, checked: 0 })
+}
+/// Away from the desktop: the hosts say so when there is no mouse, or no finger any more.
+const GONE: f32 = -10000.0
+
+test "one finger is enough to draw a wall, and to erase it" {
+    let size = world_size(1000.0, 500.0, USUAL.tall)
+    let w = World.empty(size.0, size.1, 6)
+    let hand = AWAY
+    assert poke(mut w, mut hand, DRAW, 200.0, 250.0, true) && poke(mut w, mut hand, DRAW, 800.0, 250.0, true)
+    assert !poke(mut w, mut hand, DRAW, 800.0, 250.0, false)
+    w.rise(1.0)
+    assert w.ground.any
+    // Without a button or a finger down, the eraser only passes over it.
+    assert !poke(mut w, mut hand, ERASE, 200.0, 250.0, false) && !poke(mut w, mut hand, ERASE, 800.0, 250.0, false)
+    assert poke(mut w, mut hand, ERASE, 190.0, 250.0, true) && poke(mut w, mut hand, ERASE, 810.0, 250.0, true)
+    w.rise(1.0)
+    assert !w.ground.any
+}
+
+test "a stroke starts where the finger lands, not where the last one ended" {
+    let size = world_size(1000.0, 500.0, USUAL.tall)
+    let w = World.empty(size.0, size.1, 6)
+    let hand = AWAY
+    let _ = poke(mut w, mut hand, DRAW, 200.0, 250.0, true)
+    let _ = poke(mut w, mut hand, DRAW, 300.0, 250.0, true)
+    assert !poke(mut w, mut hand, DRAW, GONE, GONE, false)
+    let _ = poke(mut w, mut hand, DRAW, 800.0, 250.0, true)
+    let strokes = w.ground.strokes.len()
+    assert strokes == 3
+    let last = w.ground.strokes[strokes - 1]
+    assert last.x0 == last.x1 && last.y0 == last.y1
+}
+
+test "a finger acts at once, for as long as it stays, and leaves nothing behind" {
+    let size = world_size(1000.0, 500.0, USUAL.tall)
+    let w = World.empty(size.0, size.1, 6)
+    for i in 0..200 { w.clump(5.0 + (i % 40).to_f32(), 5.0 + (i / 40).to_f32(), REMAINS, 1) }
+    pass(mut w, 40, AWAY)
+    let sown = w.count[PLANKTON]
+    let hand = AWAY
+    // The mouse takes some frames to be felt, and lets go when it rests.
+    let _ = poke(mut w, mut hand, FEED, 700.0, 300.0, false)
+    assert hand.force < 0.5
+    let _ = poke(mut w, mut hand, FEED, GONE, GONE, false)
+    assert hand.force == 0.0
+    for _ in 0..100 {
+        let _ = poke(mut w, mut hand, FEED, 700.0, 300.0, true)
+        assert hand.force == 1.0
+    }
+    let near: u64 = 0
+    for i in 0..w.x.len() {
+        if (w.x[i] - hand.x).abs() <= 3.0 && (w.y[i] - hand.y).abs() <= 3.0 { near += 1 }
+    }
+    assert near > 90 && w.count[PLANKTON] > sown
+    let grains = w.x.clone()
+    let _ = poke(mut w, mut hand, FEED, GONE, GONE, true)
+    assert hand.force == 0.0
+    for i in 0..grains.len() { assert w.x[i] == grains[i] }
+}
+
 test "every room of a maze can be reached" {
     for seed in 0..12 {
         let w = World.empty(136.0, 88.0, seed.to_u32())

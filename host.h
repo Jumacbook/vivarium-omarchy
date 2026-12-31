@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { PUSH, GATHER, FEED, DRAW, NOTHING, NUDGE };
+enum { PUSH, GATHER, FEED, DRAW, NOTHING, NUDGE, ERASE };
 enum { SPECIES = 12, ALL_SPECIES = (1u << SPECIES) - 1 };
 
 typedef struct {
@@ -28,7 +28,7 @@ bool own_folder(char *to, size_t size, const char *variable, const char *usual);
 
 // host_linux.c: the screens.
 void request_frame(void);                   // draw again even if paused
-void screens_changed(void);                 // whether to show them, or to let the clicks through, may have changed
+void screens_changed(void);                 // whether to show them, or the tool of the mouse, may have changed
 // What takes the place of the wallpaper on a screen: something in full screen, another wallpaper, and the bar along its
 // edges. Compared byte by byte, so without any gap.
 typedef struct { int covered, buried; float left, top, right, bottom; } Space;
@@ -63,7 +63,7 @@ void serve(const struct pollfd *from, int n);
 int run_command(const char *const command[]);      // without waiting for it: something to watch for its end, or -1
 
 int viv_open(float scale, float *size, size_t n);
-int viv_wait(float *frame, size_t n, int idle);
+int viv_wait(uint64_t life, float *frame, size_t n, int idle);
 void viv_draw(const float *drops, size_t floats, float unit, float margin, float time);
 void viv_walls(const float *solid, size_t n, unsigned cols, unsigned rows);
 int viv_shoot(const float *drops, size_t floats, float w, float h, float unit, float margin, float time, float scale, float scene, float mood, float dim, const char *path, size_t path_len);

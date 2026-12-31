@@ -6,7 +6,8 @@ A living wallpaper for [Omarchy](https://omarchy.org): a small ecosystem of soft
 
 Nothing here is a video. Each creature is a body of a few dozen grains held together by its own rules, and lives its life: flowers
 filter the plankton, grazers nibble the flowers, hunters chase the grazers, giants chase the hunters, cleaners eat what is left.
-They smell each other, flee, feed, split in two and die. Your mouse can push them, gather them, feed them, or draw walls in their way.
+They smell each other, flee, feed, split in two and die. Your mouse, or your finger on a touch screen, can push them, gather them,
+feed them, or draw walls in their way.
 
 | | |
 |---|---|
@@ -37,7 +38,7 @@ sudo pacman-key --lsign-key FF9A9ABE31532C296C2BC1135EE6DDED48885B95
 Then copy the command of the [latest release](https://github.com/Jumacbook/vivarium-omarchy/releases/latest). It looks like this one:
 
 ```bash
-sudo pacman -U "https://github.com/Jumacbook/vivarium-omarchy/releases/download/v1.0.1/vivarium-1.0.1-1-$(uname -m).pkg.tar.zst"
+sudo pacman -U "https://github.com/Jumacbook/vivarium-omarchy/releases/download/v1.0.2/vivarium-1.0.2-1-$(uname -m).pkg.tar.zst"
 vivarium
 ```
 
@@ -46,6 +47,10 @@ look in the AUR for another package of the same name. I have none there.
 
 The flask appears in the bar: click on it for the settings, right-click to pause. A theme that brings its own bar hides it:
 `vivarium` puts it there too.
+
+On a touch screen, your finger replaces the mouse on the wallpaper. While the creatures are awake, a double tap there is for them:
+to open the wallpapers of Omarchy that way, pause the vivarium, or choose No effect in the Mouse tab. A double-click still opens
+them. Draw walls and Erase keep every click and every tap for the walls, even on a paused vivarium.
 
 From then on, the vivarium comes back each time you log in, unless you say otherwise in the Desktop tab. To update, run the command
 of the new release. To remove it, `sudo pacman -R vivarium`: you get your previous wallpaper back.
@@ -80,9 +85,10 @@ organised and tested.
 
 ## What has been tried
 
-It is developed on an Omarchy 4.6 virtual machine, on `aarch64`. The packages for both processors pass the same tests and draw the
-same creatures, to the last grain. If something looks wrong on your Intel, AMD or NVIDIA graphics, please
-[tell me](https://github.com/Jumacbook/vivarium-omarchy/issues), with the output of `journalctl --user -u vivarium`.
+It is developed on an Omarchy 4.6 virtual machine, on `aarch64`, where a virtual touch screen plays the part of a real one. The
+packages for both processors pass the same tests and draw the same creatures, to the last grain. If something looks wrong on your
+Intel, AMD or NVIDIA graphics, please [tell me](https://github.com/Jumacbook/vivarium-omarchy/issues), with the output of
+`journalctl --user -u vivarium`.
 
 ## Licence
 

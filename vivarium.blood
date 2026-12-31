@@ -41,8 +41,9 @@ const GATHER: u64 = 1
 const FEED: u64 = 2
 const DRAW: u64 = 3
 const NUDGE: u64 = 5
+const ERASE: u64 = 6
 
-/// The mouse. `force` goes from 0, absent, to 1; `vx`, `vy` is its velocity.
+/// The mouse, or a finger. `force` goes from 0, absent, to 1; `vx`, `vy` is its velocity.
 @derive(Copy)
 pub struct Hand { pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub force: f32, pub tool: u64 }
 pub const AWAY: Hand = Hand { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, force: 0.0, tool: PUSH }

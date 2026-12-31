@@ -21,7 +21,7 @@ Settings settings;
 static const Settings USUAL = {.speed = 1, .species = ALL_SPECIES, .crowd = .8f * .16f, .tall = 80 / .6f, .mood = .55f, .shade = .73f, .rest_on_battery = true};
 static const struct { const char *name; float *at; float least, most; bool whole; } NUMBERS[] = {
     {"speed", &settings.speed, .25f, 4, false}, {"crowd", &settings.crowd, .05f, .30f, false}, {"tall", &settings.tall, 45, 140, false},
-    {"ground", &settings.ground, 0, 2, true},   {"tool", &settings.tool, 0, NUDGE, true},      {"scene", &settings.scene, 0, 2, true},
+    {"ground", &settings.ground, 0, 2, true},   {"tool", &settings.tool, 0, ERASE, true},      {"scene", &settings.scene, 0, 2, true},
     {"mood", &settings.mood, 0, 1, false},      {"dim", &settings.dim, 0, 1, false},           {"shade", &settings.shade, 0, 1, false},
     {"tab", &settings.tab, 0, 3, true},
 };
@@ -225,7 +225,7 @@ bool control_open(void) {
     if (json_object_is_type(kept, json_type_object)) apply(kept);
     json_object_put(kept);
     pending = (Actions){0};
-    if ((int)settings.tool == DRAW) settings.tool = PUSH;      // never start with the desktop out of reach
+    if ((int)settings.tool == DRAW || (int)settings.tool == ERASE) settings.tool = PUSH;     // never start with the desktop out of reach
 
     const int other = reach();
     if (other >= 0) { close(other); fprintf(stderr, "vivarium: already running\n"); return false; }

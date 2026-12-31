@@ -1,7 +1,7 @@
 # Maintainer: Jumacbook <33217498+Jumacbook@users.noreply.github.com>
 # Built by build.sh, next to this file: it makes the source archive from the working tree.
 pkgname=vivarium
-pkgver=1.0.1
+pkgver=1.0.2
 pkgrel=1
 _blood=0.0.25
 pkgdesc='A living wallpaper for Omarchy: a small ecosystem of creatures drawn as gel'
@@ -45,6 +45,7 @@ check() {
   blood test --timeout 600   # one test needs more than the usual 30 s on an emulated processor
   tests/likeness.sh
   tests/launcher.sh
+  tests/hand.sh
 }
 
 package() {

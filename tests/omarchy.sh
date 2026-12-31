@@ -17,9 +17,8 @@ picture=$(realpath -- "$1")
 [[ -f $picture ]] || exit 1
 if [[ $picture == */vivarium-*.png ]]; then touch "$HOME/setting"; sleep .4; fi
 exec 9> "$HOME/lock"
-flock 9
-sleep .3
-ln -nsf "$picture" "$HOME/.local/state/omarchy/current/background"
+change() { flock 9; sleep "$1"; ln -nsf "$picture" "$HOME/.local/state/omarchy/current/background"; }
+if [[ -e $HOME/clip ]]; then change .8 & else change .3; fi          # before a clip, the command ends at once
 SH
 cat > "$T/bin/omarchy-theme-bg-next" <<'SH'
 #!/bin/bash
@@ -52,9 +51,9 @@ now() {                              # whether it lives, and the current wallpap
 }
 becomes() {                          # in time, and for good: it stays so for that many seconds. No timer lasts longer than 6
   local since=
-  for _ in {1..80}; do
+  for _ in {1..32}; do
     if [[ $(now) != "$2" ]]; then since=; elif ((SECONDS - ${since:=$SECONDS} >= ${3:-3})); then echo "ok  $1"; return; fi
-    sleep .2
+    sleep .5                         # more often, all these cases would slow each other down
   done
   echo "NO  $1: $(now), not $2"; cat "$HOME/log"
 }
@@ -75,9 +74,9 @@ living() { start; say '{"paused": true}'; on; becomes "it takes its place among 
 
 on_then_off() { start; on; off; becomes "on, then off at once" "false chosen.png"; }
 on_then_off_later() { start; on; sleep .5; off; becomes "on, then off half a second later" "false chosen.png"; }
+setting() { for _ in {1..200}; do [[ -e $HOME/setting ]] && return; sleep .05; done; }      # its picture is on its way
 on_then_off_late() {
-  start; on
-  for _ in {1..200}; do [[ -e $HOME/setting ]] && break; sleep .05; done
+  start; on; setting
   off; becomes "on, then off just as its picture takes its place" "false chosen.png"
 }
 off_then_on() { living; off; on; becomes "off, then on at once" "true vivarium"; }
@@ -91,6 +90,26 @@ other_wallpaper() {
   becomes "another wallpaper, chosen while it was about to renew its picture" "false next.png"
   if compgen -G "$stills/vivarium-*.png" > /dev/null; then echo "NO  it leaves no picture behind"; else echo "ok  it leaves no picture behind"; fi
 }
+other_wallpaper_late() {
+  living; rm "$HOME/setting"; say '{"scene": 1}'; setting
+  omarchy-theme-bg-set "$HOME/next.png"
+  becomes "another wallpaper, chosen just as its new picture takes its place" "false next.png"
+}
+other_wallpaper_after_a_clip() {
+  living; rm "$HOME/setting"; touch "$HOME/clip"; say '{"scene": 1}'; setting
+  omarchy-theme-bg-set "$HOME/next.png"
+  becomes "the same, with a clip that comes first" "false next.png"
+}
+two_other_wallpapers() {
+  living; rm "$HOME/setting"; say '{"scene": 1}'; setting
+  omarchy-theme-bg-set "$HOME/next.png"; sleep .1; omarchy-theme-bg-set "$HOME/night.png"
+  becomes "two others, one right after the other: the last one stays" "false night.png"
+}
+on_then_other_wallpaper() {
+  start; on; setting
+  omarchy-theme-bg-set "$HOME/next.png"
+  becomes "on, then another wallpaper before it has taken its place" "false next.png"
+}
 off_while_painting() { living; say '{"scene": 1}'; sleep 2.6; off; becomes "off while it renews its picture" "false chosen.png"; }
 other_theme() {
   living; theme day; becomes "another theme while it is paused" "true vivarium" 7
@@ -102,9 +121,17 @@ there_and_back() {
   living; theme day; becomes "there" "true vivarium" 7; theme night; becomes "and back between two themes" "true vivarium" 7
   off; becomes "then off, to the first wallpaper of all" "false chosen.png"
 }
+there_and_back_at_once() {
+  living; say '{"scene": 1}'; sleep 1.4; theme day; theme night
+  becomes "and back at once, while it renews its picture" "true vivarium" 7
+}
 behind_a_link() {
   mkdir "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$stills"
   living; off; becomes "with its folder behind a link" "false chosen.png"
+}
+before_behind_a_link() {
+  ln -s "$HOME" "$HOME/elsewhere"; ln -nsf "$HOME/elsewhere/chosen.png" "$current/background"
+  living; off; on; becomes "off, then on at once, with the wallpaper from before behind a link" "true vivarium"
 }
 renewed() {
   living
@@ -115,8 +142,11 @@ renewed() {
   else becomes "another scenery, another picture" "true vivarium" 1; fi
 }
 gone() { living; rm "$HOME/chosen.png"; off; becomes "a wallpaper that is gone is replaced by the next one" "false next.png"; }
+gone_then_on() { living; rm "$HOME/chosen.png"; off; on; becomes "then on at once" "true vivarium"; }
 
-cases=(renewed gone on_then_off on_then_off_later on_then_off_late off_then_on restarted other_wallpaper off_while_painting other_theme other_theme_alive there_and_back behind_a_link)
+cases=(renewed gone gone_then_on on_then_off on_then_off_later on_then_off_late off_then_on restarted
+  other_wallpaper other_wallpaper_late other_wallpaper_after_a_clip two_other_wallpapers on_then_other_wallpaper off_while_painting
+  other_theme other_theme_alive there_and_back there_and_back_at_once behind_a_link before_behind_a_link)
 for one in "${cases[@]}"; do (try "$one") > "$T/said/$one" 2> /dev/null & done
 wait
 cd "$T/said" || exit

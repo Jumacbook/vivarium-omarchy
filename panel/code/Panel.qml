@@ -132,7 +132,7 @@ Panel {
   // Same order as on the Mac, whatever the numbers of the tools.
   readonly property var tools: [
     { id: 0, icon: "\u{F004C}" }, { id: 5, icon: "\u{F02C7}" }, { id: 1, icon: "\u{F0044}" },
-    { id: 2, icon: "\u{F032A}" }, { id: 3, icon: "\u{F03EB}" }, { id: 4, icon: "\u{F073A}" }
+    { id: 2, icon: "\u{F032A}" }, { id: 3, icon: "\u{F03EB}" }, { id: 6, icon: "\u{F01FE}" }, { id: 4, icon: "\u{F073A}" }
   ]
   readonly property bool bare: ground === 0      // the only walls are those drawn by hand
   readonly property int speciesCount: 12
@@ -224,11 +224,15 @@ Panel {
     case "shadeReset": change("shade", .73); break
     case "battery": change("restOnBattery", !restOnBattery); break
     case "login": startAtLogin(!atLogin); break
-    case "reset": say("reset", true); break
+    case "reset": asking = true; break
     }
   }
 
+  property bool asking: false        // whether to lose every setting: a single click must not
+
+  onOnlineChanged: if (!online) asking = false
   onOpenedChanged: {
+    asking = false
     if (!opened) return
     loginProbe.running = true
     if (!online) link.connected = true
@@ -495,10 +499,12 @@ Panel {
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
+      id: keys
       property alias flick: flick
       property alias column: column
       anchors.fill: parent
       implicitHeight: column.implicitHeight
+      blocked: root.asking
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
       onActivateRequested: if (root.cursorActive) root.activate(root.cursorRow, root.cursorIndex)
       onCloseRequested: root.close()
@@ -698,7 +704,7 @@ Panel {
               visible: root.bare
               width: parent.width
               row: "wipe"
-              iconText: "\u{F01FE}"
+              iconText: "\u{F0A7A}"
               text: strings.t("wipe")
               tooltipText: strings.t("wipe.hint")
             }
@@ -728,6 +734,31 @@ Panel {
               text: strings.t("reset")
             }
           }
+        }
+      }
+
+      ConfirmDialog {
+        anchors.fill: parent
+        opened: root.asking
+        message: strings.t("reset.ask") + "\n\n" + strings.t("reset.note")
+        cancelText: strings.t("cancel")
+        confirmText: strings.t("reset.yes")
+        foreground: root.foreground
+        background: Commons.Color.popups.background
+        fontFamily: root.fontFamily
+        onOpenedChanged: {
+          selectedIndex = 1          // Return says yes, as in the other questions of Omarchy
+          if (opened) forceActiveFocus()
+          else keys.forceActiveFocus()
+        }
+        Keys.onPressed: function(event) {
+          if (!event.isAutoRepeat) handleKey(event)        // the key that asked may still be down
+          event.accepted = true
+        }
+        onCanceled: root.asking = false
+        onConfirmed: {
+          root.asking = false
+          root.say("reset", true)
         }
       }
     }

@@ -16,8 +16,8 @@ the twin of a macOS app, https://github.com/Jumacbook/vivarium-macos, looked for
    |---|---|---|
    | simulation, commands and their tests | `*.blood` | the same files: they never change here first |
    | how everything looks | `shader.metal.inc` | `shaders/`: same names, same order |
-   | window, screens, frames, mouse | `host_mac.m` | `host_linux.c`, `render_gl.c`, `hyprland.c`, `loop.c`, `shot.c` |
-   | settings, their limits and defaults | `panel_mac.m` (`USUAL`, `recall`), `viv_wait` in `host_mac.m` | `control.c` (`USUAL`, `NUMBERS`), `viv_wait` in `host_linux.c` |
+   | window, screens, frames, mouse and fingers | `host_mac.m` | `host_linux.c`, `render_gl.c`, `hyprland.c`, `loop.c`, `shot.c` |
+   | settings, their limits and defaults | `panel_mac.m` (`USUAL`, `recall`), `next_frame` in `host_mac.m` | `control.c` (`USUAL`, `NUMBERS`), `viv_wait` in `host_linux.c` |
    | panel | `panel_mac.m` | `panel/code/Panel.qml`, its words in `panel/i18n/` in French and English |
    | pause on battery | `panel_mac.m` (`watchPower`) | `control.c` |
    | start at login | `panel_mac.m` (`SMAppService`) | `desktop/vivarium.service`, which the panel enables or disables; when it is out, or can't live, `vivarium-login.service` gives the wallpaper back |
@@ -36,13 +36,14 @@ the twin of a macOS app, https://github.com/Jumacbook/vivarium-macos, looked for
 | `~/.blood/bin/blood test` | the simulation | nothing |
 | `tests/likeness.sh` | the same creatures and the same look as on macOS | ImageMagick |
 | `tests/launcher.sh` | the `vivarium` command | nothing |
+| `tests/hand.sh` | what the creatures get of the mouse and of a finger | nothing |
 | `tests/settings.sh` | the settings, their file and their socket | a Wayland session, `jq`, Python |
 | `tests/omarchy.sh` | its place among Omarchy's wallpapers and themes | a Hyprland session, `jq` |
 | `tests/session.sh` | all of it together, once installed: command, panel, login | your own Omarchy session, `jq` |
 
 Omarchy's screensaver hides the vivarium, which then draws nothing, and the last two tests fail: move the mouse first.
 
-`packaging/build.sh` makes the package in a clean container, with the first three.
+`packaging/build.sh` makes the package in a clean container, with the first four.
 
 To know how many frames it draws, and what they cost, stop its service while it is alive, and run it by hand: `systemctl --user stop
 vivarium`, then `VIVARIUM_STATS=1 build/vivarium`. It says so every five seconds.

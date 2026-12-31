@@ -64,7 +64,7 @@ is "a pause by hand outlives the battery" "$resting" '[true,false]'
 say '{"paused": false}'
 
 say '{"crowd": 99, "tall": -5, "tool": 77, "scene": 1.9, "species": -1, "unknown": [1, {}]}'
-is "values out of reach stop at the edge" '[.crowd, .tall, .tool, .scene, .species]' '[0.3,45,5,1,4095]'
+is "values out of reach stop at the edge" '[.crowd, .tall, .tool, .scene, .species]' '[0.3,45,6,1,4095]'
 for line in 'nonsense' '[]' '"text"' '{"mood": ' ''; do build/vivarium panel "$line" > /dev/null && { echo "NO  it accepts $line"; bad=1; }; done
 is "nonsense is refused, and changes nothing" '[.crowd, .mood]' '[0.3,0.55]'
 say '{"crowd": "many", "species": "all", "mood": null, "paused": "no"}'
@@ -93,8 +93,8 @@ is "they come back at the next launch, but not the drawing tool" '[.mood, .dim, 
 say '{"reset": true}'; is "and the original ones on demand" '[.crowd, .tall, .mood, .dim, .ground, .species]' '[0.128,133.3,0.55,0,0,4095]'
 say '{"shade": 0.4, "restOnBattery": false, "tab": 2}'; say '{"reset": true}'
 is "which leave the desktop as it was chosen" '[.shade, .restOnBattery, .tab]' '[0.4,false,2]'
-say '{"mood": 0.35}'; stop; start
-is "a change made just before leaving is kept" .mood 0.35
+say '{"mood": 0.35, "tool": 6}'; stop; start
+is "a change made just before leaving is kept, but not the eraser" '[.mood, .tool]' '[0.35,0]'
 mkdir "$T/dotfiles"; mv "$file" "$T/dotfiles/"; ln -s "$T/dotfiles/settings.json" "$file"
 say '{"mood": 0.45}'; stop; start
 expect "and written where a link leads, for those who keep their settings elsewhere" "$(readlink "$file") $(jq .mood "$file")" "$T/dotfiles/settings.json 0.45"

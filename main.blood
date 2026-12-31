@@ -14,7 +14,7 @@ namespace vivarium
 /// The window, the GPU and the panel, in `host_mac.m` and `panel_mac.m`.
 extern service Host {
     fn open(scale: f32, mut size: [f32]) -> i32 = "viv_open"
-    fn wait(mut input: [f32], idle: i32) -> i32 = "viv_wait"
+    fn wait(life: u64, mut input: [f32], idle: i32) -> i32 = "viv_wait"
     fn draw(drops: [f32], unit: f32, margin: f32, time: f32) = "viv_draw"
     fn walls(solid: [f32], cols: u32, rows: u32) = "viv_walls"
     fn shoot(drops: [f32], w: f32, h: f32, unit: f32, margin: f32, time: f32, scale: f32, scene: f32, mood: f32, dim: f32, path: [u8]) -> i32 = "viv_shoot"
@@ -248,7 +248,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             }
             return if ok { 0 } else { 1 }
         }
-        run(mut drops)
+        run()
     }
 }
 
@@ -284,7 +284,10 @@ fn brush_radius(w: World, dig: bool) -> f32 {
 
 /// The single boundary for the frame layout from viv_wait in host_mac.m.
 struct Frame {
-    x: f32, y: f32, drawing: bool, digging: bool
+    /// Where the mouse or a finger is, in points from the bottom left. Negative when there is nobody.
+    x: f32, y: f32
+    /// The left button or a finger, and the right button.
+    pressed: bool, digging: bool
     width: f32, height: f32
     settings: Settings
     renew: bool, wipe: bool, checked: u64
@@ -292,7 +295,7 @@ struct Frame {
 
 fn read(input: [f32]) -> Frame {
     Frame {
-        x: input[0], y: input[1], drawing: input[2] > 0.0, digging: input[3] > 0.0
+        x: input[0], y: input[1], pressed: input[2] > 0.0, digging: input[3] > 0.0
         width: input[4], height: input[5]
         settings: Settings {
             speed: input[6], species_mask: input[7].to_u64(), crowd: input[8], tall: input[9]
@@ -307,68 +310,99 @@ fn settled(w: World, lens: Lens, s: Settings) -> bool {
     s.speed == 0.0 && lens.tall == s.tall && lens.still >= 10 && !w.ground.moving && w.x.len() == w.target
 }
 
-/// The live wallpaper: every frame, reads the mouse and the panel, and follows.
-fn run(mut drops: Vec<f32>) -> u8 needs { Host } {
+/// What the wallpaper keeps from one frame to the next.
+struct Life {
+    w: World
+    lens: Lens
+    s: Settings
+    hand: Hand
+    /// Whether the walls have changed since they were last sent.
+    fresh: bool
+    drops: Vec<f32>
+}
+
+/// The live wallpaper.
+fn run() -> u8 needs { Host } {
     let size: [f32; 2] = [0.0; 2]
     if Host.open(SCALE, mut size) == 0 { return 1 }
     let input: [f32; 18] = [0.0; 18]
-    if Host.wait(mut input, 0) == 0 { return 0 }
-    let frame = read(input)
-    let s = frame.settings
-    let lens = Lens { width: frame.width, height: frame.height, tall: s.tall, still: 0 }
-    let w = populate(frame.width, frame.height, s, (std.perf.now_ns() % 1000000007).to_u32())
+    if Host.wait(0, mut input, 0) == 0 { return 0 }
+    let f = read(input)
+    let s = f.settings
+    let w = populate(f.width, f.height, s, (std.perf.now_ns() % 1000000007).to_u32())
     for _ in 0..HEAD_START { w.step(DT, AWAY) }
-    let hand = AWAY
-    let fresh = true          // whether the walls have changed since they were last sent
+    let life = std.hot.box_new(Life {
+        w: move w, lens: Lens { width: f.width, height: f.height, tall: s.tall, still: 0 }, s, hand: AWAY, fresh: true, drops: []
+    })
     let idle: i32 = 0
-    while Host.wait(mut input, idle) == 1 {
-        frame = read(input)
-        let next = frame.settings
-        let zooming = lens.tall != next.tall
-        if frame.renew {
-            w = populate(frame.width, frame.height, next, (std.perf.now_ns() % 1000000007).to_u32())
-            lens = Lens { width: frame.width, height: frame.height, tall: next.tall, still: 0 }
-            fresh = true
+    while Host.wait(life, mut input, idle) == 1 { idle = frame(life, input) }
+    0
+}
+
+/// On macOS, an open menu or a button held down keeps the main thread to itself: the host plays the frames from there meanwhile.
+@target(os: "macos")
+@export("viv_frame")
+pub fn viv_frame(life: u64, input: [f32]) -> i32 { provide { Host } { frame(life, input) } }
+
+/// One frame: reads the mouse and the panel, and follows. 1 when the next one would be the same.
+fn frame(life: u64, input: [f32]) -> i32 needs { Host } {
+    std.hot.with_box_mut<Life, i32>(life, |mut l| {
+        let f = read(input)
+        let next = f.settings
+        let zooming = l.lens.tall != next.tall
+        if f.renew {
+            l.w = populate(f.width, f.height, next, (std.perf.now_ns() % 1000000007).to_u32())
+            l.lens = Lens { width: f.width, height: f.height, tall: next.tall, still: 0 }
+            l.fresh = true
         } else {
-            if next.ground != s.ground || frame.wipe { w.plan(next.ground) }
-            if look(mut w, mut lens, frame.width, frame.height, next.tall) { fresh = true }
-            if lens.still == 0 { hand = AWAY }
+            if next.ground != l.s.ground || f.wipe { l.w.plan(next.ground) }
+            if look(mut l.w, mut l.lens, f.width, f.height, next.tall) { l.fresh = true }
+            if l.lens.still == 0 { l.hand = AWAY }
         }
         // Changing screens alone must not trigger introductions.
-        if next.species_mask == 0 { w.target = w.x.len() }
-        else if next.crowd != s.crowd || zooming || s.species_mask == 0 {
-            w.target = matter((w.w, w.h), next)
+        if next.species_mask == 0 { l.w.target = l.w.x.len() }
+        else if next.crowd != l.s.crowd || zooming || l.s.species_mask == 0 {
+            l.w.target = matter((l.w.w, l.w.h), next)
         }
-        if s.tool != next.tool || (s.speed == 0.0 && next.speed > 0.0) { hand = AWAY }
-        s = next
-        w.set_species(s.species_mask)
-        if frame.checked != 0 { w.seed_missing(frame.checked) }
-        w.swell = if s.scene == WATER { 1.0 } else { 0.0 }
+        if l.s.tool != next.tool || (l.s.speed == 0.0 && next.speed > 0.0) { l.hand = AWAY }
+        l.s = next
+        l.w.set_species(next.species_mask)
+        if f.checked != 0 { l.w.seed_missing(f.checked) }
+        l.w.swell = if next.scene == WATER { 1.0 } else { 0.0 }
 
-        let unit = lens.height / lens.tall
-        let margin = MARGIN * lens.tall
-        let x = frame.x / unit + margin
-        let y = frame.y / unit + margin
-        if s.tool == DRAW && (frame.drawing || frame.digging) {
-            // From where the mouse was a frame ago, unless the button has only just gone down.
+        if touch(mut l.w, mut l.hand, l.lens, f) { l.fresh = true }
+        play(mut l.w, next.speed, if next.tool == PUSH || next.tool == GATHER || next.tool == NUDGE { l.hand } else { AWAY })
+        if l.fresh { Host.walls(l.w.ground.solid, l.w.ground.cols.to_u32(), l.w.ground.rows.to_u32()); l.fresh = false }
+        pack(l.w, mut l.drops)
+        Host.draw(l.drops, l.lens.height / l.lens.tall, MARGIN * l.lens.tall, l.w.time)
+        if settled(l.w, l.lens, next) { 1 } else { 0 }
+    })
+}
+
+/// What the hand does this frame: it moves, draws or erases walls, and feeds. Whether the walls have changed.
+fn touch(mut w: World, mut hand: Hand, lens: Lens, f: Frame) -> bool {
+    if f.x < 0.0 { hand = AWAY; return false }
+    let unit = lens.height / lens.tall
+    let x = f.x / unit + MARGIN * lens.tall
+    let y = f.y / unit + MARGIN * lens.tall
+    let tool = f.settings.tool
+    if tool == DRAW || tool == ERASE {
+        let down = f.pressed || f.digging
+        if down {
+            // From where it was a frame ago, unless it has only just come down.
             let from = if hand.force > 0.0 { (hand.x, hand.y) } else { (x, y) }
-            let dig = frame.digging
+            let dig = f.digging || tool == ERASE
             let radius = brush_radius(w, dig)
             w.draw(from.0, from.1, x, y, radius, dig)
-            fresh = true
-            hand = Hand { x, y, vx: 0.0, vy: 0.0, force: 1.0, tool: DRAW }
-        } else {
-            hand = follow(hand, x, y, s.tool)
-            if s.tool == DRAW { hand.force = 0.0 }
         }
-        if s.tool == FEED && hand.force > 0.5 && s.speed > 0.0 { w.feed(x, y) }
-        play(mut w, s.speed, if s.tool == PUSH || s.tool == GATHER || s.tool == NUDGE { hand } else { AWAY })
-        if fresh { Host.walls(w.ground.solid, w.ground.cols.to_u32(), w.ground.rows.to_u32()); fresh = false }
-        pack(w, mut drops)
-        Host.draw(drops, unit, margin, w.time)
-        idle = if settled(w, lens, s) { 1 } else { 0 }
+        hand = Hand { x, y, vx: 0.0, vy: 0.0, force: if down { 1.0 } else { 0.0 }, tool }
+        return down
     }
-    0
+    hand = follow(hand, x, y, tool)
+    // A finger is as strong as can be from its first frame to its last, even when it doesn't move.
+    if f.pressed && tool != NUDGE { hand.force = 1.0 }
+    if tool == FEED && hand.force > 0.5 && f.settings.speed > 0.0 { w.feed(x, y) }
+    false
 }
 
 /// The hand one frame later, with the mouse at (x, y). It is strong while the mouse moves and lets
