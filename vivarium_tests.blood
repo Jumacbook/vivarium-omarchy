@@ -1,0 +1,1255 @@
+namespace vivarium
+
+/// Every particle is in the world, belongs to a creature of its own species, and is counted once.
+fn sound(w: World) -> bool {
+    let count: [u64; 14] = [0; 14]
+    let size = Vec.filled<u64>(w.crews.len(), 0)
+    for i in 0..w.x.len() {
+        let kind = w.kind[i].to_u64()
+        let crew = w.crew[i].to_u64()
+        count[kind] += 1
+        size[crew] += 1
+        if !(w.x[i] >= 0.0 && w.x[i] < w.w && w.y[i] >= 0.0 && w.y[i] < w.h) { return false }
+        if loose(kind) != (crew == 0) { return false }
+        if crew > 0 && w.crews[crew].kind != kind { return false }
+    }
+    for k in 0..KINDS { if count[k] != w.count[k] { return false } }
+    for c in 0..w.crews.len() { if size[c] != w.crews[c].size { return false } }
+    true
+}
+
+fn pass(mut w: World, steps: u64, hand: Hand) { for _ in 0..steps { w.step(DT, hand) } }
+
+test "surface coordinates wrap with the body and cleaner fur spins in place" {
+    let w = World.empty(60.0, 40.0, 3)
+    w.clump(59.5, 0.5, CLEANER, 1)
+    w.clump(15.0, 10.0, PLANKTON, 1)
+    w.x[0] = 0.5
+    w.y[0] = 39.5
+    w.was[0] = REMAINS.to_u8()
+    w.turn[0] = 0.5
+    let drops: Vec<f32> = []
+    pack(w, mut drops)
+    assert drops.len() == 2 * STRIDE
+    assert drops[2] == 1.0 && drops[3] == -1.0
+    assert drops[4] == 1.0 && drops[5] == 0.0
+    assert drops[6] == CLEANER.to_f32() && drops[7] == REMAINS.to_f32() && drops[8] == 0.5
+    assert drops[STRIDE + 2] == 0.0 && drops[STRIDE + 3] == 0.0 && drops[STRIDE + 6] == PLANKTON.to_f32()
+    w.time = 1.0
+    pack(w, mut drops)
+    assert drops.len() == 2 * STRIDE
+    assert drops[4] == w.nature[CLEANER].spin.cos() && drops[5] == w.nature[CLEANER].spin.sin()
+}
+
+test "each jelly texture follows its own pulse without moving its particles" {
+    let w = World.empty(60.0, 40.0, 9)
+    w.clump(24.0, 20.0, JELLY, 24)
+    w.clump(42.0, 20.0, JELLY, 24)
+    let drops: Vec<f32> = []
+    w.crews[1].spread = 0.0
+    w.crews[2].spread = 16.0
+    pack(w, mut drops)
+    for i in 0..48 {
+        let j = i * STRIDE
+        let me = w.crews[w.crew[i].to_u64()]
+        let scale = drops[j + 4] * me.hx + drops[j + 5] * me.hy
+        assert drops[j] == w.x[i] && drops[j + 1] == w.y[i]
+        assert scale > 0.7 && scale < 1.4
+        assert (scale > 1.0) == (i < 24)
+    }
+}
+
+test "a jelly gathers detached beads across the seam and keeps pulsing" {
+    let w = World.empty(60.0, 60.0, 11)
+    w.set_species(1 << (JELLY - FLOWER))
+    w.nature[JELLY].burn = 0.0
+    w.clump(59.0, 30.0, JELLY, 24)
+    // Three beads beyond the reach of the ordinary kernel.
+    for i in 0..3 {
+        w.x[i] = 9.0
+        w.y[i] = 26.0 + 4.0 * i.to_f32()
+    }
+    pass(mut w, 60, AWAY)
+    for _ in 0..4 {
+        let low = 100.0
+        let high = 0.0
+        for _ in 0..45 {
+            w.step(DT, AWAY)
+            assert w.herd(JELLY) == 1 && w.count[JELLY] == 24
+            // Check the drawn shape, including its motion smoothing.
+            let reach = 0.0
+            for i in 0..24 {
+                let p = w.seen(i)
+                let dx = gap(p.0, w.crews[1].x, w.w)
+                let dy = gap(p.1, w.crews[1].y, w.h)
+                let d = dx*dx + dy*dy
+                assert d < 5.0 * 5.0
+                reach += d
+            }
+            high = std.num.max(high, reach)
+            low = std.num.min(low, reach)
+        }
+        assert high > 1.12 * low
+    }
+    assert sound(w)
+}
+
+test "a jelly can still feed and divide at full size" {
+    let w = World.empty(60.0, 60.0, 11)
+    w.set_species(1 << (JELLY - FLOWER))
+    w.nature[JELLY].burn = 0.0
+    w.clump(30.0, 30.0, JELLY, NATURE[JELLY].split - 1)
+    w.clump(30.0, 30.0, PLANKTON, 1)
+    for _ in 0..60 {
+        w.step(DT, AWAY)
+        if w.herd(JELLY) == 2 { break }
+    }
+    assert w.herd(JELLY) == 2 && w.count[JELLY] == NATURE[JELLY].split && sound(w)
+}
+
+test "matter goes round but is never created or lost" {
+    let w = World.new(80.0, 50.0, 640, 4, 3)
+    for _ in 0..12 {
+        pass(mut w, 50, AWAY)
+        assert w.x.len() == 640
+        assert sound(w)
+    }
+}
+
+test "the scenery never stops, however long the world lives" {
+    let w = World.empty(60.0, 40.0, 3)
+    w.time = 999999.9
+    pass(mut w, 2, AWAY)
+    assert w.time < 1.0
+}
+
+test "nor does a jellyfish stop beating" {
+    let w = World.empty(60.0, 40.0, 3)
+    w.clump(30.0, 20.0, JELLY, 40)
+    w.crews[1].phase = 10.0 * TAU - 0.01
+    pass(mut w, 2, AWAY)
+    assert w.crews[1].phase < 1.0
+}
+
+test "the same seed gives the same world" {
+    let a = World.new(60.0, 40.0, 300, 4, 9)
+    let b = World.new(60.0, 40.0, 300, 4, 9)
+    pass(mut a, 100, AWAY)
+    pass(mut b, 100, AWAY)
+    for i in 0..300 { assert a.x[i] == b.x[i] && a.y[i] == b.y[i] && a.kind[i] == b.kind[i] }
+}
+
+test "the menu diets, smells and flight responses agree" {
+    let foods: [u64; 14] = [
+        0, 1 << PLANKTON, (1 << FLOWER) | (1 << ANEMONE) | (1 << CORAL),
+        (1 << GRAZER) | (1 << CLEANER) | (1 << MINNOW) | (1 << MIMIC), (1 << REMAINS) | (1 << PARASITE),
+        (1 << PLANKTON) | (1 << MINNOW) | (1 << FIREFLY), 1 << PLANKTON,
+        (1 << HUNTER) | (1 << JELLY), 1 << PLANKTON,
+        1 << REMAINS, 1 << PLANKTON, 1 << PLANKTON, 1 << REMAINS, 0
+    ]
+    for a in 0..KINDS {
+        for b in 0..KINDS {
+            assert eats(a, b) == ((foods[a] & (1 << b)) != 0)
+            if loose(a) || a == b { continue }
+            assert (taste(a, b) > 0.0) == eats(a, b)
+            assert (taste(a, b) < 0.0) == eats(b, a)
+        }
+    }
+}
+
+test "each species eats according to its diet" {
+    for eater in FLOWER..REMAINS {
+        for prey in 0..KINDS {
+            let w = World.empty(60.0, 60.0, 5)
+            // Everyone is welcome and nobody wears out, so that only eating can change the numbers.
+            w.set_species(first_species(12))
+            for k in 0..KINDS { w.nature[k].burn = 0.0 }
+            // Prey stays put: rooted eaters only get what comes to them.
+            w.nature[prey].swim = 0.0
+            w.nature[prey].idle = 0.0
+            let near = if loose(prey) { 3.0 } else if prey == PARASITE { 4.0 } else { 7.0 }
+            w.clump(30.0, 30.0, eater, NATURE[eater].split / 2)
+            w.clump(30.0 + near, 30.0, prey, if loose(prey) { 14 } else { NATURE[prey].split / 2 })
+            let before = w.count[prey]
+            pass(mut w, 125, AWAY)
+            let eaten = w.count[prey] + 3 < before
+            // Grains also come and go by themselves, and nobody's own kin count as prey.
+            assert loose(prey) || prey == eater || eaten == eats(eater, prey)
+            assert !loose(prey) || !eats(eater, prey) || w.count[prey] < before
+        }
+    }
+}
+
+test "a hunter brushing against a flower keeps its tail" {
+    for seed in 1..17 {
+        let w = World.empty(60.0, 60.0, seed.to_u32())
+        w.set_species(first_species(12))
+        w.nature[FLOWER].burn = 0.0
+        w.nature[HUNTER].burn = 0.0
+        w.clump(30.0, 30.0, FLOWER, 22)
+        w.clump(33.0, 30.0, HUNTER, 23)
+        pass(mut w, 180, AWAY)
+        assert w.count[HUNTER] == 23 && w.herd(HUNTER) == 1 && sound(w)
+    }
+}
+
+test "competition reduces each hunter's bite when prey is scarce" {
+    let lone: f32 = 0.0
+    for hunters in [1u64, 5] {
+        let w = World.empty(90.0, 60.0, 13)
+        w.clump(30.0, 30.0, HUNTER, 23)
+        w.clump(33.0, 30.0, GRAZER, 28)
+        // Keep the prey fraction and the first hunter's hunger identical.
+        for _ in 1..hunters { w.clump(70.0, 30.0, HUNTER, 23) }
+        w.clump(10.0, 10.0, PLANKTON, 200 - w.x.len())
+        fill(mut w)
+        let bite = w.tables.jaw[GRAZER * (w.x.len() + LANES)]
+        if hunters == 1 { lone = bite } else { assert bite > 0.0 && bite < lone }
+    }
+}
+
+test "cohesion still permits division at full size and tearing under extreme strain" {
+    for k in [GRAZER, HUNTER, GIANT] {
+        for strain in 0..2 {
+            let w = World.empty(100.0, 60.0, 2)
+            w.set_species(1 << (k - FLOWER))
+            let n = NATURE[k].split / (1 + strain)
+            w.clump(50.0, 30.0, k, n)
+            if strain == 1 {
+                for i in 0..n { w.x[i] = if i < n / 2 { 35.0 } else { 65.0 } }
+            }
+            assert w.herd(k) == 1
+            w.step(DT, AWAY)
+            assert w.herd(k) == 2 && w.count[k] == n && sound(w)
+        }
+    }
+}
+
+test "a creature too small falls apart" {
+    let w = World.empty(60.0, 60.0, 2)
+    w.clump(30.0, 30.0, HUNTER, 5)
+    w.step(DT, AWAY)
+    assert w.herd(HUNTER) == 0
+    assert w.count[REMAINS] == 5
+    assert sound(w)
+}
+
+test "a nudge slides the whole creature in the direction of the stroke" {
+    let w = World.empty(80.0, 60.0, 11)
+    w.clump(30.0, 30.0, FLOWER, 25)
+    w.clump(62.0, 30.0, FLOWER, 25)
+    pass(mut w, 40, AWAY)
+    let start = w.crews[1].x
+    let other = w.crews[2].x
+    let h = follow(AWAY, start - 1.0, 30.0, NUDGE)
+    for i in 0..30 {
+        h = follow(h, h.x + 0.3, h.y, NUDGE)
+        w.step(DT, h)
+    }
+    assert w.crews[1].x > start + 7.0 && w.crews[1].x < start + 10.0
+    assert (w.crews[2].x - other).abs() < 1.0
+    assert w.herd(FLOWER) == 2 && sound(w)
+    assert follow(h, h.x, h.y, NUDGE).force == 0.0
+    assert follow(h, h.x + 25.0, h.y, NUDGE).force == 0.0
+}
+
+test "nudges follow small strokes and cap the length of a quick diagonal sweep" {
+    let h = follow(AWAY, 1.0, 1.0, NUDGE)
+    let gentle = follow(h, 1.3, 0.6, NUDGE)
+    assert (gentle.vx * DT - 0.3).abs() < 0.001 && (gentle.vy * DT + 0.4).abs() < 0.001
+    let sweep = follow(h, 4.0, 5.0, NUDGE)
+    assert (sweep.vx * DT - 0.54).abs() < 0.001 && (sweep.vy * DT - 0.72).abs() < 0.001
+}
+
+test "a brisk stroke carries the whole body even in slow motion" {
+    for speed in [0.25f32, 0.5, 1.0, 2.0, 4.0] {
+        let w = World.empty(80.0, 60.0, 11)
+        w.clump(30.0, 30.0, FLOWER, 25)
+        pass(mut w, 40, AWAY)
+        let start = w.crews[1].x
+        let h = follow(AWAY, start - 1.0, 30.0, NUDGE)
+        for _ in 0..12 {
+            h = follow(h, h.x + 1.1, h.y, NUDGE)
+            play(mut w, speed, h)
+        }
+        assert w.crews[1].x > start + 8.5 && w.crews[1].x < start + 11.5
+        assert w.herd(FLOWER) == 1 && sound(w)
+        let x = w.x[0]
+        play(mut w, 0.0, h)
+        assert w.x[0] == x
+    }
+}
+
+test "the hand clears the place it touches, even across the edge" {
+    let w = World.empty(60.0, 60.0, 4)
+    w.clump(1.0, 30.0, CLEANER, 36)
+    pass(mut w, 50, Hand { x: 59.5, y: 30.0, vx: 0.0, vy: 0.0, force: 1.0, tool: PUSH })
+    for i in 0..w.x.len() {
+        let dx = gap(w.x[i], 59.5, 60.0)
+        let dy = gap(w.y[i], 30.0, 60.0)
+        assert dx * dx + dy * dy > 9.0
+    }
+}
+
+/// How much closer to a hand 14 units away a creature gets.
+fn lured(kind: u64) -> f32 {
+    let w = World.empty(90.0, 90.0, 4)
+    w.clump(45.0, 45.0, kind, 32)
+    pass(mut w, 150, Hand { x: 59.0, y: 45.0, vx: 0.0, vy: 0.0, force: 1.0, tool: PUSH })
+    let far: f32 = 0.0
+    for i in 0..w.x.len() { far += gap(59.0, w.x[i], 90.0).abs() }
+    14.0 - far / w.x.len().to_f32()
+}
+
+test "hunters come to the hand and grazers run from it" {
+    assert lured(HUNTER) > 2.0
+    assert lured(GRAZER) < -2.0
+}
+
+test "every ring ends within reach" {
+    for k in 0..KINDS { assert NATURE[k].ring + 2.0 * NATURE[k].width <= REACH }
+}
+
+/// Whether no particle has its centre in the solid part of a wall.
+fn walls_hold(w: World) -> bool {
+    for i in 0..w.x.len() {
+        let x = (w.x[i] * w.ground.cols.to_f32() / w.w).to_u64() % w.ground.cols
+        let y = (w.y[i] * w.ground.rows.to_f32() / w.h).to_u64() % w.ground.rows
+        if w.ground.solid[y * w.ground.cols + x] > 0.95 { return false }
+    }
+    true
+}
+
+test "a nudge cannot drive a creature through a wall" {
+    for speed in [0.25f32, 0.5, 1.0, 2.0, 4.0] {
+        let w = World.empty(80.0, 60.0, 11)
+        w.clump(30.0, 30.0, FLOWER, 25)
+        w.draw(40.0, 5.0, 40.0, 55.0, 1.1, false)
+        pass(mut w, 40, AWAY)
+        for _ in 0..70 {
+            let x = w.crews[1].x
+            let y = w.crews[1].y
+            let h = follow(follow(AWAY, x - 3.0, y, NUDGE), x, y, NUDGE)
+            play(mut w, speed, h)
+            for i in 0..w.x.len() { assert w.x[i] < 40.0 }
+        }
+        assert w.crews[1].x > 33.0 && sound(w)
+    }
+}
+
+test "nobody gets out of a closed yard, and nobody stands in a wall" {
+    let w = World.empty(90.0, 90.0, 6)
+    w.clump(45.0, 45.0, HUNTER, 40)
+    w.clump(52.0, 45.0, GRAZER, 40)
+    w.draw(30.0, 30.0, 60.0, 30.0, 1.1, false)
+    w.draw(60.0, 30.0, 60.0, 60.0, 1.1, false)
+    w.draw(60.0, 60.0, 30.0, 60.0, 1.1, false)
+    w.draw(30.0, 60.0, 30.0, 30.0, 1.1, false)
+    for _ in 0..8 {
+        pass(mut w, 100, AWAY)
+        assert walls_hold(w)
+        for i in 0..w.x.len() { assert w.x[i] > 30.0 && w.x[i] < 60.0 && w.y[i] > 30.0 && w.y[i] < 60.0 }
+    }
+}
+
+test "smells go around walls, not through them" {
+    let w = World.empty(90.0, 90.0, 6)
+    w.clump(45.0, 45.0, GRAZER, 30)
+    w.draw(38.0, 38.0, 52.0, 38.0, 1.1, false)
+    w.draw(52.0, 38.0, 52.0, 52.0, 1.1, false)
+    w.draw(52.0, 52.0, 38.0, 52.0, 1.1, false)
+    pass(mut w, 60, AWAY)
+    let through = w.smell[GRAZER * w.smell_cols * w.smell_rows + 22 * w.smell_cols + 28]
+    let around = w.smell[GRAZER * w.smell_cols * w.smell_rows + 22 * w.smell_cols + 16]
+    assert around > through * 4.0
+}
+
+test "digging opens a wall again" {
+    let w = World.empty(60.0, 60.0, 6)
+    w.draw(10.0, 30.0, 50.0, 30.0, 1.1, false)
+    assert w.ground.any
+    w.draw(8.0, 30.0, 52.0, 30.0, 2.4, true)
+    assert !w.ground.any
+}
+
+test "every room of a maze can be reached" {
+    for seed in 0..12 {
+        let w = World.empty(136.0, 88.0, seed.to_u32())
+        w.lay(MAZE)
+        // Floods the smell cells from the first open one.
+        let n = w.shut.len()
+        let wet = Vec.filled<bool>(n, false)
+        let open: u64 = 0
+        for i in 0..n { if w.shut[i] == 0.0 { open += 1 } }
+        let first: u64 = 0
+        while w.shut[first] > 0.0 { first += 1 }
+        let todo: Vec<u64> = [first]
+        wet[first] = true
+        let reached: u64 = 0
+        while todo.len() > 0 {
+            let at = todo.pop() ?? 0
+            reached += 1
+            let x = at % w.smell_cols
+            let y = at / w.smell_cols
+            let next: [u64; 4] = [y * w.smell_cols + (x + 1) % w.smell_cols, y * w.smell_cols + (x + w.smell_cols - 1) % w.smell_cols
+                (y + 1) % w.smell_rows * w.smell_cols + x, (y + w.smell_rows - 1) % w.smell_rows * w.smell_cols + x]
+            for k in 0..4 { if !wet[next[k]] && w.shut[next[k]] == 0.0 { wet[next[k]] = true; todo.push(next[k]) } }
+        }
+        assert reached == open
+        assert open * 2 > n
+    }
+}
+
+test "population changes bodies rather than filling the background with food" {
+    let mask = 1u64 << (HUNTER - FLOWER)
+    let w = World.with_species(100.0, 70.0, 600, mask, 11)
+    pass(mut w, 120, AWAY)
+    let old = w.herd(HUNTER)
+    let grains = w.count[PLANKTON] + w.count[REMAINS]
+    w.target = 1800
+    pass(mut w, 60, AWAY)
+    assert w.x.len() == 1800 && w.herd(HUNTER) > old * 2
+    assert w.count[PLANKTON] + w.count[REMAINS] < grains + 120
+    assert w.count[HUNTER] + w.count[PLANKTON] + w.count[REMAINS] == 1800
+    let high = w.herd(HUNTER)
+    w.target = 600
+    pass(mut w, 120, AWAY)
+    assert w.x.len() == 600 && w.herd(HUNTER) < high / 2 && w.herd(HUNTER) > 0
+    assert sound(w)
+}
+
+test "the full population slider works even when the desktop hits the particle limit" {
+    let s = USUAL
+    let size = world_size(1800.0, 1125.0, 125.0)
+    let last: u64 = 0
+    for i in 5..31 {
+        s.crowd = i.to_f32() / 100.0
+        let next = matter(size, s)
+        assert next > last && next <= MOST.to_u64()
+        last = next
+    }
+    s.species_mask = 0
+    let empty = matter(size, s)
+    s.crowd = 0.05
+    assert matter(size, s) == empty
+}
+
+test "dragging population back and forth while paused preserves the terrain and selected species" {
+    let w = World.with_species(110.0, 80.0, 1200, 0x0d, 6)
+    w.draw(12.0, 12.0, 92.0, 12.0, 1.1, false)
+    pass(mut w, 120, AWAY)
+    let time = w.time
+    for size in [300u64, 2300, 850, 1500, 301, 300, 1200] {
+        w.target = size
+        for _ in 0..150 { play(mut w, 0.0, AWAY) }
+        assert w.x.len() == size && w.time == time && sound(w)
+        assert w.ground.solid[12 * w.ground.cols + 50] > 0.95
+        for k in FLOWER..REMAINS { assert (w.herd(k) > 0) == selected(0x0d, k) }
+    }
+}
+
+test "species and numbers follow the settings while the world lives" {
+    let w = World.new(100.0, 70.0, 1000, 8, 3)
+    pass(mut w, 50, AWAY)
+    w.set_species(first_species(2))
+    w.target = 700
+    pass(mut w, 900, AWAY)
+    assert w.x.len() == 700
+    for k in HUNTER..REMAINS { assert w.count[k] == 0 }
+    w.set_species(first_species(5))
+    w.target = 1200
+    pass(mut w, 900, AWAY)
+    assert w.x.len() == 1200
+    for k in FLOWER..MINNOW { assert w.count[k] > 0 }
+    assert sound(w)
+}
+
+test "each of the twelve names can be selected independently at birth" {
+    assert first_species(0) == 0 && first_species(4) == 15 && first_species(8) == 255
+    for mask in 0..4096 {
+        let w = World.with_species(100.0, 70.0, 300, mask, 7)
+        for k in FLOWER..REMAINS {
+            let on = ((mask >> (k - 1)) & 1) == 1
+            assert (w.count[k] > 0) == on
+            if on { assert w.count[k] * 5 >= NATURE[k].split }
+        }
+        assert sound(w)
+    }
+}
+
+test "extinction lasts until the species is explicitly reintroduced" {
+    let w = World.with_species(78.2, 50.6, 300, 0x40, 3)
+    // Nothing here can feed giants. Speed up their ordinary metabolism.
+    w.nature[GIANT].burn = 0.1
+    pass(mut w, 150, AWAY)
+    assert w.herd(GIANT) == 0 && w.x.len() == 300 && sound(w)
+    for _ in 0..300 {
+        w.set_species(0x40)
+        w.step(DT, AWAY)
+        assert w.count[GIANT] == 0
+    }
+    w.target = 450
+    for _ in 0..12 { w.adjust_population() }
+    assert w.x.len() == 450 && w.crews[0].size == 450
+    w.set_species(0)
+    w.set_species(0x40)
+    assert w.herd(GIANT) == 1 && w.x.len() == 450 && sound(w)
+}
+
+test "surplus plankton cannot be moved into a new hunter" {
+    let w = World.empty(90.0, 60.0, 42)
+    w.set_species(4)
+    w.nature[HUNTER].burn = 0.0
+    w.clump(16.0, 30.0, HUNTER, 27)
+    w.clump(65.0, 30.0, PLANKTON, 300)
+    for _ in 0..150 {
+        w.step(DT, AWAY)
+        assert w.herd(HUNTER) == 1 && w.count[HUNTER] == 27 && w.count[PLANKTON] == 300
+    }
+    assert sound(w)
+}
+
+test "nearby plankton feeds a division in place without drawing on distant grains" {
+    let w = World.empty(100.0, 70.0, 6)
+    w.nature[FLOWER].burn = 0.0
+    w.clump(20.0, 35.0, FLOWER, NATURE[FLOWER].split - 1)
+    w.clump(23.0, 35.0, PLANKTON, 8)
+    w.clump(70.0, 35.0, PLANKTON, 270)
+    for _ in 0..100 {
+        w.step(DT, AWAY)
+        if w.herd(FLOWER) > 1 { break }
+    }
+    assert w.herd(FLOWER) == 2 && w.count[FLOWER] >= NATURE[FLOWER].split
+    let distant: u64 = 0
+    let fading: u64 = 0
+    for i in 0..w.x.len() {
+        if w.x[i] > 45.0 {
+            assert w.kind[i].to_u64() == PLANKTON
+            distant += 1
+        } else if w.was[i].to_u64() == PLANKTON && w.kind[i].to_u64() == FLOWER && w.turn[i] == 0.0 {
+            fading += 1
+        }
+    }
+    assert distant == 270 && fading > 0 && w.x.len() == 321 && sound(w)
+}
+
+test "all twelve predator and prey pairs gain matter on a real fatal bite" {
+    let pairs: u64 = 0
+    for eater in FLOWER..REMAINS {
+        for prey in FLOWER..REMAINS {
+            if !eats(eater, prey) { continue }
+            let w = World.empty(60.0, 60.0, 3)
+            w.set_species(first_species(12))
+            let size = NATURE[eater].split / 2
+            let last = (NATURE[prey].split + 4) / 5
+            w.clump(30.0, 30.0, eater, size)
+            w.clump(33.0, 30.0, prey, last)
+            w.nature[eater].burn = 0.0
+            w.nature[prey].burn = 0.0
+            for i in 0..w.x.len() {
+                w.x[i] = if i < size { 30.0 } else { 33.0 }
+                w.y[i] = 30.0
+            }
+            w.wound[size] = 0.99
+            w.step(DT, AWAY)
+            let gain = 1 + (last - 1) / 2
+            assert w.count[eater] == size + gain && w.count[prey] == 0
+            assert w.count[REMAINS] == last - gain && w.x.len() == size + last && sound(w)
+            let before = w.crews[1].spacing
+            w.step(DT, AWAY)
+            // The cleaner keeps its three rigid pads even after a meal.
+            if eater == CLEANER { assert w.crews[1].spacing == before }
+            else { assert w.crews[1].spacing > before }
+            pairs += 1
+        }
+    }
+    assert pairs == 12
+}
+
+test "each filter or scavenger consumes a single loose grain without taking neighbours" {
+    let pairs: u64 = 0
+    for eater in FLOWER..REMAINS {
+        for grain in [PLANKTON, REMAINS] {
+            if !eats(eater, grain) { continue }
+            let w = World.empty(60.0, 60.0, 3)
+            w.set_species(first_species(12))
+            let size = NATURE[eater].split / 2
+            w.clump(30.0, 30.0, eater, size)
+            w.clump(33.0, 30.0, grain, 8)
+            w.nature[eater].burn = 0.0
+            for i in 0..w.x.len() {
+                w.x[i] = if i < size { 30.0 } else { 33.0 }
+                w.y[i] = 30.0
+            }
+            w.wound[size] = 0.99
+            w.step(DT, AWAY)
+            assert w.count[eater] == size + 1 && w.crews[0].size == 7 && sound(w)
+            pairs += 1
+        }
+    }
+    assert pairs == 9
+}
+
+test "unclaimed remains become plankton without restarting any species" {
+    let w = World.empty(60.0, 60.0, 17)
+    w.clump(28.0, 30.0, REMAINS, 80)
+    pass(mut w, 1200, AWAY)
+    assert w.count[PLANKTON] > 0 && w.count[REMAINS] > 0
+    assert w.count[PLANKTON] + w.count[REMAINS] == 80 && sound(w)
+}
+
+test "two predators share one carcass by proximity" {
+    let w = World.empty(60.0, 60.0, 3)
+    w.clump(27.0, 30.0, HUNTER, 20)
+    w.clump(37.0, 30.0, ANEMONE, 33)
+    w.clump(32.0, 30.0, MINNOW, 6)
+    for i in 53..59 {
+        w.x[i] = if i < 56 { 30.0 } else { 34.0 }
+        w.y[i] = 30.0
+    }
+    w.y[55] += 1.0
+    w.y[58] += 1.0
+    feed_captures(mut w, [Capture { particle: 53, prey: 3, eater: 1 }, Capture { particle: 56, prey: 3, eater: 2 }])
+    assert w.crew[54] == 1 && w.crew[57] == 2
+    assert w.count[HUNTER] == 22 && w.count[ANEMONE] == 35 && w.count[REMAINS] == 2 && sound(w)
+}
+
+test "a dying grazer cannot keep a flower or claim extra tissue in either bite order" {
+    for order in 0..2 {
+        let w = World.empty(60.0, 60.0, 3)
+        w.clump(30.0, 30.0, FLOWER, 9)
+        w.clump(30.0, 30.0, GRAZER, 12)
+        w.clump(30.0, 30.0, HUNTER, 20)
+        for i in 0..21 { w.x[i] = 30.0; w.y[i] = 30.0 }
+        let a = Capture { particle: 0, prey: 1, eater: 2 }
+        let b = Capture { particle: 9, prey: 2, eater: 3 }
+        let c = Capture { particle: 10, prey: 2, eater: 3 }
+        if order == 0 { feed_captures(mut w, [a, b, c]) } else { feed_captures(mut w, [c, b, a]) }
+        assert w.count[HUNTER] == 27 && w.count[REMAINS] == 14 && sound(w)
+        assert w.count[FLOWER] == 0 && w.count[GRAZER] == 0
+    }
+}
+
+test "extinction clears old scent before manual reintroduction" {
+    let w = World.empty(60.0, 60.0, 3)
+    w.clump(20.0, 30.0, CLEANER, 24)
+    waft(mut w)
+    let cells = w.smell_cols * w.smell_rows
+    let cell = CLEANER * cells + 15 * w.smell_cols + 10
+    assert w.smell[cell] > 0.0
+    w.set_species(0)
+    w.clump(45.0, 30.0, CLEANER, 24)
+    waft(mut w)
+    assert w.smell[cell] == 0.0 && sound(w)
+}
+
+test "a fatal bite shares the last tissue once, even across a seam" {
+    for bites in 1..3 {
+        let w = World.empty(60.0, 60.0, 3)
+        w.clump(1.5, 30.0, HUNTER, 20)
+        w.clump(58.5, 30.0, CLEANER, 12)
+        w.nature[HUNTER].burn = 0.0
+        w.nature[CLEANER].burn = 0.0
+        for i in 0..32 {
+            w.x[i] = if i < 20 { 1.5 } else { 58.5 }
+            w.y[i] = 30.0
+            if i >= 20 && i < 20 + bites { w.wound[i] = 0.99 }
+        }
+        w.step(DT, AWAY)
+        let extra = (12 - bites) / 2
+        assert w.count[HUNTER] == 20 + bites + extra
+        assert w.count[REMAINS] == 12 - bites - extra && w.count[CLEANER] == 0
+        assert w.x.len() == 32 && sound(w)
+        for i in 0..32 {
+            if w.was[i].to_u64() == CLEANER { assert w.turn[i] == 0.0 }
+        }
+    }
+}
+
+test "a hunter cannot swallow remote, obstructed or still changing tissue" {
+    let w = World.empty(60.0, 60.0, 3)
+    w.clump(30.0, 30.0, HUNTER, 20)
+    w.clump(31.0, 30.0, CLEANER, 12)
+    w.draw(32.0, 24.0, 32.0, 36.0, 0.9, false)
+    for i in 20..32 {
+        w.x[i] = 34.0
+        w.y[i] = 30.0
+    }
+    w.x[20] = 30.5
+    w.x[21] = 31.0
+    w.x[22] = 25.0
+    w.x[23] = 30.8
+    w.turn[23] = 0.5
+    feed_captures(mut w, [Capture { particle: 20, prey: 2, eater: 1 }])
+    assert w.crew[21] == 1 && w.count[HUNTER] == 22
+    assert w.count[REMAINS] == 10 && sound(w)
+}
+
+test "a grain can be eaten across the seam but never through a wall" {
+    for wall in 0..2 {
+        let w = World.empty(60.0, 60.0, 3)
+        w.clump(58.5, 30.0, PLANKTON, 1)
+        w.clump(1.5, 30.0, FLOWER, 20)
+        for i in 0..21 {
+            w.x[i] = if i == 0 { 58.5 } else { 1.5 }
+            w.y[i] = 30.0
+        }
+        w.wound[0] = 0.99
+        if wall == 1 { w.draw(0.0, 24.0, 0.0, 36.0, 1.1, false) }
+        w.step(DT, AWAY)
+        assert w.count[PLANKTON] == wall && sound(w)
+        for i in 0..21 {
+            if w.kind[i].to_u64() == PLANKTON { assert w.wound[i] < 0.99 }
+        }
+    }
+}
+
+test "a recheck between frames only reintroduces the requested missing species" {
+    let w = World.with_species(100.0, 60.0, 600, 5, 3)
+    for i in 0..w.x.len() { if w.crew[i] != 0 { drop(mut w, i) } }
+    let input: [f32; 18] = [0.0; 18]
+    input[7] = 5.0
+    input[17] = 4.0
+    let frame = read(input)
+    w.set_species(frame.settings.species_mask)
+    w.seed_missing(frame.checked)
+    assert w.herd(HUNTER) == 1 && w.herd(FLOWER) == 0
+    w.seed_missing(6)
+    assert w.herd(HUNTER) == 1 && w.herd(GRAZER) == 0 && w.x.len() == 600 && sound(w)
+}
+
+test "plankton gathers gradually into local patches" {
+    let w = World.empty(80.0, 60.0, 7)
+    w.clump(40.0, 30.0, PLANKTON, 25)
+    for i in 0..25 {
+        w.x[i] = 32.0 + (i % 5).to_f32() * 4.0
+        w.y[i] = 22.0 + (i / 5).to_f32() * 4.0
+    }
+    w.step(DT, AWAY)
+    // A patch takes time to gather. No grain should already be near its neighbour.
+    for i in 0..25 {
+        for j in 0..i {
+            let dx = w.x[i] - w.x[j]
+            let dy = w.y[i] - w.y[j]
+            assert dx * dx + dy * dy > 9.0
+        }
+    }
+    pass(mut w, 159, AWAY)
+    let neighbours: u64 = 0
+    for i in 0..25 {
+        for j in 0..i {
+            let dx = w.x[i] - w.x[j]
+            let dy = w.y[i] - w.y[j]
+            if dx * dx + dy * dy < 9.0 { neighbours += 1 }
+        }
+    }
+    assert neighbours > 10 && w.count[PLANKTON] == 25 && sound(w)
+}
+
+test "the panel can hide every species and bring them back while paused" {
+    let w = World.new(100.0, 70.0, 1000, 8, 3)
+    pass(mut w, 80, AWAY)
+    let time = w.time
+    w.set_species(0)
+    for i in 0..w.x.len() {
+        assert loose(w.kind[i].to_u64()) && loose(w.was[i].to_u64())
+    }
+    for mask in 0..4096 {
+        w.set_species(mask)
+        for k in FLOWER..REMAINS {
+            assert (w.herd(k) > 0) == selected(mask, k)
+        }
+        assert w.x.len() == 1000 && w.target == 1000 && w.time == time && sound(w)
+    }
+}
+
+test "hidden species stay out of the food chain and do not respawn" {
+    let w = World.new(105.0, 70.0, 1200, 8, 62)
+    w.lay(ROCKS)
+    pass(mut w, 40, AWAY)
+    w.set_species(0)
+    pass(mut w, 100, AWAY)
+    assert w.count[PLANKTON] + w.count[REMAINS] == w.x.len()
+    w.set_species(0x81)
+    w.resize(110.0, 80.0)
+    pass(mut w, 700, AWAY)
+    assert w.herd(FLOWER) > 0 && w.herd(JELLY) > 0
+    for k in GRAZER..JELLY { assert w.count[k] == 0 }
+    assert w.ground.any && w.x.len() == 1200 && sound(w)
+}
+
+test "changing the size of the world, or feeding it, loses nobody" {
+    let w = World.new(100.0, 70.0, 900, 4, 3)
+    w.lay(ROCKS)
+    pass(mut w, 50, AWAY)
+    for size in 0..6 {
+        w.resize(80.0 + size.to_f32() * 15.0, 60.0 + size.to_f32() * 8.0)
+        w.feed(40.0, 30.0)
+        pass(mut w, 20, AWAY)
+        assert w.x.len() == 900
+        assert sound(w)
+        assert w.ground.any
+    }
+}
+
+/// Takes the world to a new size as the slider does, a few percent at a time.
+fn ease(mut w: World, width: f32, height: f32) {
+    let sx = std.num.clamp(width / w.w, 0.97, 1.03)
+    let sy = std.num.clamp(height / w.h, 0.97, 1.03)
+    for _ in 0..200 {
+        if w.w == width && w.h == height { return }
+        w.resize(if (width / w.w - 1.0).abs() < 0.03 { width } else { w.w * sx }, if (height / w.h - 1.0).abs() < 0.03 { height } else { w.h * sy })
+        w.step(DT, AWAY)
+    }
+}
+
+test "zoom leaves terrain, strokes and erased gaps fixed throughout the drag and after release" {
+    for kind in OPEN..ROCKS + 1 {
+        let s = USUAL
+        s.ground = kind
+        let w = populate(1512.0, 982.0, s, 9)
+        let lens = Lens { width: 1512.0, height: 982.0, tall: s.tall, still: 0 }
+        let pen = brush_radius(w, false)
+        let eraser = brush_radius(w, true)
+        w.draw(w.w * 0.1, w.h * 0.5, w.w * 0.9, w.h * 0.5, pen, false)
+        w.draw(w.w * 0.5, w.h * 0.4, w.w * 0.5, w.h * 0.6, eraser, true)
+        let before = w.ground.solid.clone()
+        for tall in [46.0f32, 139.0, 80.0] {
+            for _ in 0..80 {
+                assert !look(mut w, mut lens, 1512.0, 982.0, tall)
+                assert w.ground.solid.len() == before.len()
+                assert (brush_radius(w, false) / lens.tall - pen / s.tall).abs() < 0.00001
+                assert (brush_radius(w, true) / lens.tall - eraser / s.tall).abs() < 0.00001
+                for i in 0..before.len() { assert w.ground.solid[i] == before[i] }
+            }
+            assert lens.tall == tall
+        }
+    }
+}
+
+test "a new screen aspect changes terrain width once, even at a half-cell boundary" {
+    let s = USUAL
+    let w = populate(1512.0, 982.0, s, 9)
+    let lens = Lens { width: 1512.0, height: 982.0, tall: s.tall, still: 0 }
+    let rows = w.ground.rows
+    let cols = w.ground.cols
+    assert look(mut w, mut lens, 1620.0, 960.0, 80.0)
+    assert w.ground.cols != cols && w.ground.rows == rows
+    for _ in 0..80 { assert !look(mut w, mut lens, 1620.0, 960.0, 46.0) }
+}
+
+test "a fixed wall blocks a push even at maximum creature size" {
+    for speed in [0.25f32, 0.5, 1.0, 2.0, 4.0] {
+        let w = World.empty(80.0, 50.0, 11)
+        w.ground = Ground.new(211.0, 132.0)
+        w.clump(30.0, 25.0, FLOWER, 25)
+        let r = brush_radius(w, false)
+        w.draw(40.0, 2.0, 40.0, 48.0, r, false)
+        pass(mut w, 40, AWAY)
+        for _ in 0..90 {
+            let x = w.crews[1].x
+            let y = w.crews[1].y
+            let h = follow(follow(AWAY, x - 3.0, y, NUDGE), x, y, NUDGE)
+            play(mut w, speed, h)
+            for i in 0..w.x.len() { assert w.x[i] < 40.0 }
+        }
+        assert sound(w)
+    }
+}
+
+test "walls come back exactly the same after the size went down and up" {
+    for ground in MAZE..ROCKS + 1 {
+        let w = World.empty(130.0, 88.0, 7)
+        w.lay(ground)
+        w.draw(20.0, 20.0, 60.0, 50.0, 1.1, false)
+        w.draw(90.0, 10.0, 90.0, 80.0, 2.4, true)
+        let before = w.ground.solid.clone()
+        for size in 1..40 { w.resize(130.0 - size.to_f32() * 1.7, 88.0 - size.to_f32()) }
+        for size in 1..40 { w.resize(130.0 + size.to_f32(), 88.0 + size.to_f32()) }
+        w.resize(130.0, 88.0)
+        assert w.ground.solid.len() == before.len()
+        for i in 0..before.len() { assert (w.ground.solid[i] - before[i]).abs() < 0.01 }
+    }
+}
+
+test "a maze keeps wide rooms and thin walls at every size" {
+    let w = World.empty(132.0, 88.0, 7)
+    w.lay(MAZE)
+    for size in 0..5 {
+        w.resize(75.0 + size.to_f32() * 38.0, 50.0 + size.to_f32() * 25.0)
+        w.refit()
+        w.rise(1.0)
+        let full: f32 = 0.0
+        for v in w.ground.solid { full += v }
+        let share = full / w.ground.solid.len().to_f32()
+        assert share > 0.02 && share < 0.16
+    }
+}
+
+test "creatures keep their shape when the size changes" {
+    let w = World.empty(90.0, 90.0, 4)
+    w.clump(1.0, 45.0, GRAZER, 40)
+    pass(mut w, 60, AWAY)
+    let wide: Vec<f32> = []
+    for i in 0..40 { wide.push(gap(w.x[i], w.x[0], w.w)) }
+    w.resize(80.0, 80.0)
+    // Crumbs it has lost by now aren't part of it any more.
+    let part: u64 = 0
+    for i in 0..40 {
+        if w.crew[i] == w.crew[0] { part += 1; assert (gap(w.x[i], w.x[0], w.w) - wide[i]).abs() < 0.01 }
+    }
+    assert w.crew[0] > 0 && part > 30
+}
+
+/// Changes the size of a living maze, then checks that every species is still there and that at most
+/// a few particles are in a wall.
+fn check_maze(width: f32, height: f32) {
+    let w = World.new(112.0, 72.0, 1300, 4, 5)
+    w.lay(MAZE)
+    pass(mut w, 200, AWAY)
+    ease(mut w, width, height)
+    w.target = (width * height * 0.16).to_u64()
+    w.refit()
+    for _ in 0..30 { w.rise(1.0 / 30.0); w.step(DT, AWAY) }
+    pass(mut w, 150, AWAY)
+    assert w.x.len() == w.target
+    assert sound(w)
+    let stuck: u64 = 0
+    for i in 0..w.x.len() {
+        let x = (w.x[i] * w.ground.cols.to_f32() / w.w).to_u64() % w.ground.cols
+        let y = (w.y[i] * w.ground.rows.to_f32() / w.h).to_u64() % w.ground.rows
+        if w.ground.solid[y * w.ground.cols + x] > 0.95 { stuck += 1 }
+    }
+    assert stuck * 100 < w.x.len()
+    for k in FLOWER..ANEMONE { assert w.herd(k) > 0 }
+}
+
+test "creatures survive in a maze when they grow" { check_maze(78.0, 50.0) }
+
+test "creatures survive in a maze when they shrink" { check_maze(140.0, 90.0) }
+
+test "no wound through a wall" {
+    let w = World.empty(60.0, 60.0, 3)
+    w.clump(28.6, 30.0, PLANKTON, 1)
+    w.clump(31.4, 30.0, FLOWER, 20)
+    for i in 0..21 { w.x[i] = if i == 0 { 28.6 } else { 31.4 }; w.y[i] = 30.0 }
+    w.draw(30.0, 24.0, 30.0, 36.0, 1.1, false)
+    w.step(DT, AWAY)
+    for i in 0..21 { if w.kind[i].to_u64() == PLANKTON { assert w.wound[i] == 0.0 } }
+}
+
+test "after trimming, a body still changing colour has no eligible tail" {
+    let w = World.empty(60.0, 60.0, 3)
+    w.clump(12.0, 12.0, PLANKTON, 300)
+    w.clump(45.0, 45.0, FLOWER, 20)
+    let c = w.crew[300].to_u64()
+    sort(mut w)
+    gather(mut w)
+    for i in 0..w.x.len() {
+        if w.crew[i].to_u64() == c {
+            w.was[i] = PLANKTON.to_u8()
+            w.turn[i] = 0.1
+        }
+    }
+    w.crews[c].debt = 1.0
+    w.target = 300
+    for _ in 0..12 { w.adjust_population() }
+    w.step(DT, AWAY)
+    assert w.count[FLOWER] == 20 && w.x.len() == 300 && sound(w)
+}
+
+test "an interrupted meal cannot flash a new body for one frame" {
+    let w = World.empty(60.0, 60.0, 1)
+    w.clump(12.0, 12.0, PLANKTON, 1)
+    w.clump(13.0, 12.0, FLOWER, 1)
+    give(mut w, 0, 1)
+    drop(mut w, 0)
+    assert w.was[0].to_u64() == PLANKTON && w.kind[0].to_u64() == REMAINS
+}
+
+test "splitting a creature preserves its surface at the instant of the cut" {
+    let before: Vec<f32> = []
+    let after: Vec<f32> = []
+    for k in FLOWER..REMAINS {
+        let w = World.empty(40.0, 40.0, 11)
+        w.set_species(1 << (k - FLOWER))
+        w.clump(20.0, 20.0, k, NATURE[k].split * 6 / 10)
+        pass(mut w, 43, AWAY)
+        pack(w, mut before)
+        halve(mut w, 1)
+        pack(w, mut after)
+        assert w.herd(k) == 2 && before.len() == after.len()
+        for i in 0..before.len() { assert before[i] == after[i] }
+    }
+}
+
+test "a captured particle carries its old pattern through sorting and crew reuse" {
+    let w = World.empty(80.0, 60.0, 11)
+    w.clump(50.0, 30.0, JELLY, 1)
+    w.clump(47.0, 30.0, GIANT, 61)
+    let before: Vec<f32> = []
+    let after: Vec<f32> = []
+    pack(w, mut before)
+    give(mut w, 0, 2)
+    w.clump(10.0, 30.0, FLOWER, 12)
+    assert w.crews[1].kind == FLOWER
+    sort(mut w)
+    pack(w, mut after)
+    let found = false
+    for i in 0..w.x.len() {
+        if w.was[i].to_u64() == JELLY {
+            found = true
+            for j in 0..6 { assert before[j] == after[STRIDE * i + j] }
+            assert after[STRIDE * i + 8] == 0.0
+        }
+    }
+    assert found && sound(w)
+}
+
+test "a turn across the seam stays local and keeps unit axes even at a half turn" {
+    let w = World.empty(60.0, 40.0, 3)
+    w.clump(59.9, 20.0, HUNTER, 22)
+    w.crews[1].hx = 1.0
+    w.crews[1].hy = 0.0
+    follow_surfaces(mut w, DT)
+    w.crews[1].x = 0.1
+    w.crews[1].hx = -1.0
+    for _ in 0..50 {
+        let last = w.crews[1].pose
+        follow_surfaces(mut w, DT)
+        let p = w.crews[1].pose
+        assert gap(p.x, 0.1, w.w).abs() <= 0.21
+        assert (p.hx * p.hx + p.hy * p.hy - 1.0).abs() < 0.0001
+        assert p.hx * last.hx + p.hy * last.hy > 0.98
+    }
+    assert w.crews[1].pose.hx < -0.99
+}
+
+test "paused frames stop only after terrain, lens and population settle" {
+    let s = USUAL
+    let w = populate(1800.0, 1125.0, s, 11)
+    let lens = Lens { width: 1800.0, height: 1125.0, tall: s.tall, still: 10 }
+    assert !settled(w, lens, s)
+    s.speed = 0.0
+    assert settled(w, lens, s)
+    w.plan(ROCKS)
+    assert !settled(w, lens, s)
+    s.tall = 46.0
+    for _ in 0..90 { let _ = look(mut w, mut lens, lens.width, lens.height, s.tall) }
+    assert settled(w, lens, s)
+    w.target += 120
+    assert !settled(w, lens, s)
+    for _ in 0..120 { play(mut w, s.speed, AWAY) }
+    assert settled(w, lens, s)
+}
+
+test "scent diffusion agrees cell for cell across vector tails and wrapped walls" {
+    for cols in [4u64, 9, 10, 11, 18, 69] {
+        let n = 5 * cols
+        let src = Vec.filled<f32>(n, 0.0)
+        let shut = Vec.filled<f32>(n, 0.0)
+        let out = Vec.filled<f32>(2 * n, 0.0)
+        for i in 0..n { src[i] = (i % 23).to_f32() * 0.027 }
+        for walls in [false, true] {
+            if walls { for i in 0..n { if i % 7 == 0 { shut[i] = 1.0 } } }
+            diffuse(src, shut, cols, 5, walls, mut out, n)
+            for i in 0..n {
+                let r = i / cols * cols + (i + 1) % cols
+                let l = i / cols * cols + (i + cols - 1) % cols
+                let u = (i + cols) % n
+                let d = (i + n - cols) % n
+                let near = src[r] + src[l] + src[u] + src[d]
+                let back = shut[r] + shut[l] + shut[u] + shut[d]
+                assert out[i] == 0.0
+                assert out[n+i] == ((src[i] + near) * 0.198 + back * src[i] * 0.198) * (1.0 - shut[i])
+            }
+        }
+    }
+}
+
+test "cleaners have three broad pads with a full centre as they turn" {
+    for size in [20u64, 36, 54] {
+        let w = World.empty(60.0, 60.0, 11)
+        w.set_species(1 << (CLEANER - FLOWER))
+        w.clump(30.0, 30.0, CLEANER, size)
+        pass(mut w, 42, AWAY)
+        for _ in 0..12 {
+            pass(mut w, 12, AWAY)
+            let me = w.crews[1]
+            let density: f32 = 0.0
+            for i in 0..w.x.len() {
+                if w.crew[i] != 1 { continue }
+                let pos = w.seen(i)
+                let x = gap(pos.0, me.x, w.w)
+                let y = gap(pos.1, me.y, w.h)
+                // Same particle falloff as the Metal field.
+                density += (-(x*x + y*y) / 1.25).exp()
+            }
+            assert density > 0.55
+            assert w.herd(CLEANER) == 1 && sound(w)
+            let r = 2.0
+            for j in 0..6 {
+                let t = j.to_f32() * TAU / 6.0
+                let force = cleaner_pads(r * t.cos(), r * t.sin(), me, (me.pad_phase.0, -me.pad_phase.1))
+                if j % 2 == 0 { assert force > 0.0 } else { assert force < 0.0 }
+            }
+        }
+    }
+}
+
+test "a pushed cleaner stays on its side of a wall" {
+    let w = World.empty(80.0, 50.0, 11)
+    w.ground = Ground.new(211.0, 132.0)
+    w.clump(30.0, 25.0, CLEANER, 36)
+    w.draw(40.0, 2.0, 40.0, 48.0, brush_radius(w, false), false)
+    pass(mut w, 40, AWAY)
+    for _ in 0..70 {
+        let c = w.crews[1]
+        let h = follow(follow(AWAY, c.x - 3.0, c.y, NUDGE), c.x, c.y, NUDGE)
+        play(mut w, 0.5, h)
+        for i in 0..w.x.len() { assert w.x[i] < 40.0 }
+    }
+    assert w.crews[1].x > 33.0 && sound(w)
+}
+
+/// Check the visible centre and the origin of the markings separately. Both
+/// must follow the actual displacement, including at a seam or a blocked stroke.
+fn check_anemone_stroke(speed: f32, blocked: bool) {
+    let w = World.empty(80.0, 60.0, 11)
+    w.set_species(1 << (ANEMONE - FLOWER))
+    w.clump(74.0, 30.0, ANEMONE, 39)
+    if blocked { w.draw(3.0, 5.0, 3.0, 55.0, 1.1, false) }
+    pass(mut w, 43, AWAY)
+    let h = follow(AWAY, w.crews[1].x, w.crews[1].y, NUDGE)
+    let drops: Vec<f32> = []
+    for frame in 0..28 {
+        let moving = frame < 12
+        h = follow(h, h.x + (if moving { 0.8 } else { 0.0 }), h.y + (if moving { 0.4 } else { 0.0 }), NUDGE)
+        play(mut w, speed, h)
+        pack(w, mut drops)
+        let dx: f32 = 0.0
+        let dy: f32 = 0.0
+        let lag_x: f32 = 0.0
+        let lag_y: f32 = 0.0
+        for i in 0..w.x.len() {
+            if w.crew[i] != 1 { continue }
+            dx += drops[i*STRIDE+2]; dy += drops[i*STRIDE+3]
+            lag_x += gap(drops[i*STRIDE], w.x[i], w.w)
+            lag_y += gap(drops[i*STRIDE+1], w.y[i], w.h)
+        }
+        let count = w.crews[1].size.to_f32()
+        assert (dx*dx + dy*dy).sqrt() < 0.45 * count
+        assert (lag_x*lag_x + lag_y*lag_y).sqrt() < 0.45 * count
+    }
+    assert w.herd(ANEMONE) == 1 && sound(w)
+}
+
+test "a pushed anemone carries its pattern through motion and release" {
+    for speed in [0.25f32, 1.0, 4.0] {
+        check_anemone_stroke(speed, false)
+        check_anemone_stroke(speed, true)
+    }
+}
+
+test "a mimic briefly dims its trace without becoming immune to a nearby hunter" {
+    let w = World.empty(80.0, 60.0, 23)
+    w.set_species(first_species(12))
+    w.clump(27.0, 30.0, HUNTER, 23)
+    w.clump(30.0, 30.0, MIMIC, 15)
+    let before = w.crews[2].debt
+    for _ in 0..15 { hide_from_hunter(mut w, 2, DT) }
+    assert w.crews[2].signal < -0.95 && w.crews[2].debt > before
+    waft(mut w)
+    let cells = w.smell_cols * w.smell_rows
+    let trace = 0.0
+    for i in 0..cells { trace += w.smell[MIMIC*cells+i] }
+    assert trace > 0.0 && trace < 0.05
+    for i in 0..w.x.len() {
+        w.x[i] = if i < 23 { 27.0 } else { 30.0 }
+        w.y[i] = 30.0
+    }
+    w.wound[23] = 0.99
+    w.step(DT, AWAY)
+    assert w.count[MIMIC] < 15 && w.count[HUNTER] > 23 && sound(w)
+    for _ in 0..65 { hide_from_hunter(mut w, 2, DT) }
+    assert w.crews[2].signal == 0.0 && w.crews[2].clock > 0.0
+}
+
+test "neighbouring fireflies synchronise across a seam" {
+    let w = World.empty(80.0, 60.0, 1)
+    w.clump(2.0, 30.0, FIREFLY, 10)
+    w.clump(75.0, 30.0, FIREFLY, 10)
+    w.crews[1].clock = 0.0
+    w.crews[2].clock = 2.0
+    let low = 1.0
+    let high = 0.0
+    for _ in 0..100 {
+        behaviours(mut w, DT)
+        low = std.num.min(low, w.crews[1].signal)
+        high = std.num.max(high, w.crews[1].signal)
+    }
+    assert (w.crews[2].clock - w.crews[1].clock).cos() > 0.98 && low < 0.2 && high > 0.9
+}
+
+test "a coral settles by a ledge and releases when it vanishes" {
+    let w = World.empty(90.0, 60.0, 21)
+    w.set_species(1 << (CORAL - FLOWER))
+    w.clump(28.0, 30.0, CORAL, 24)
+    w.draw(40.0, 3.0, 40.0, 57.0, 2.0, false)
+    pass(mut w, 420, AWAY)
+    assert w.crews[1].x > 30.0 && w.crews[1].x < 38.0 && sound(w)
+    w.lay(OPEN)
+    w.step(DT, AWAY)
+    assert w.crews[1].drift_x == 0.0 && w.crews[1].drift_y == 0.0
+}
+
+test "a host carries at most one parasite and recovers after a ride" {
+    let w = World.empty(80.0, 60.0, 5)
+    w.set_species(first_species(12))
+    w.clump(20.0, 30.0, GIANT, 62)
+    w.clump(26.0, 30.0, PARASITE, 11)
+    w.clump(14.0, 30.0, PARASITE, 11)
+    w.crews[1].speed = 0.25
+    behaviours(mut w, DT)
+    assert w.crews[2].partner == 1 && w.crews[3].partner == 0
+    let host = w.crews[1]
+    assert (host.drift_x * host.hx + host.drift_y * host.hy + 0.05).abs() < 0.0001
+    for _ in 0..80 { decide(mut w, DT, AWAY); behaviours(mut w, DT) }
+    assert w.crews[2].partner == 0 && w.crews[3].partner == 0
+    assert w.crews[1].drift_x == 0.0 && w.crews[1].drift_y == 0.0
+    assert w.count[GIANT] == 62 && sound(w)
+}
+
+test "a thin wall prevents a parasite attaching" {
+    let w = World.empty(80.0, 60.0, 15)
+    w.clump(20.0, 30.0, GIANT, 62)
+    w.clump(26.0, 30.0, PARASITE, 10)
+    w.draw(23.0, 20.0, 23.0, 40.0, 1.0, false)
+    behaviours(mut w, DT)
+    assert w.crews[2].partner == 0
+}
+
+test "the mimic mantle gathers its tips before a bend tears it apart" {
+    let w = World.empty(80.0, 60.0, 7)
+    w.set_species(1 << (MIMIC - FLOWER))
+    w.clump(30.0, 30.0, MIMIC, 10)
+    w.nature[MIMIC].burn = 0.0
+    w.draw(36.0, 18.0, 36.0, 32.0, 2.0, false)
+    pass(mut w, 1800, AWAY)
+    assert w.herd(MIMIC) == 1 && w.count[MIMIC] == 10 && sound(w)
+}
+
+test "extending the food web never creates matter, even across a pause" {
+    let w = World.new(124.0, 82.0, 1600, 12, 38)
+    w.lay(ROCKS)
+    let target = w.target
+    pass(mut w, 250, AWAY)
+    let t = w.time
+    w.set_species(first_species(8))
+    play(mut w, 0.0, AWAY)
+    for k in MIMIC..REMAINS { assert w.herd(k) == 0 }
+    w.set_species(first_species(12))
+    assert w.x.len() == target && w.time == t && sound(w)
+    pass(mut w, 250, AWAY)
+    assert w.x.len() == target && w.target == target && sound(w)
+}

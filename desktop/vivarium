@@ -1,0 +1,134 @@
+#!/bin/bash
+# The `vivarium` command, also behind the entry of the launcher. The wallpaper itself is a service of the session.
+set -uo pipefail
+
+prefix=$(realpath "$(dirname "$(readlink -f "$0")")/..")
+panel=vivarium.panel
+unit=vivarium.service
+stills=$(realpath -m -- "${XDG_STATE_HOME:-$HOME/.local/state}/vivarium")
+current=$HOME/.local/state/omarchy/current/background
+link=$HOME/.config/omarchy/plugins/$panel
+
+usage() {
+  cat <<'USAGE'
+vivarium                  brings the wallpaper to life and opens its panel
+vivarium on|off|toggle    the vivarium, or the wallpaper you had before
+vivarium pause            pauses it, or lets it live again
+vivarium set JSON         changes settings and prints them all: vivarium set '{"speed": 2, "scene": 1}'
+vivarium remove           takes it out of your session, and deletes it if you built it yourself
+
+Pictures, without touching the desktop:
+vivarium shot FILE.png SECONDS SEED [NAME=NUMBER ...]
+  names: species (1 to 12), crowd, speed, mood, dim (percent), tall, ground, scene (0 to 2)
+USAGE
+}
+
+fail() { echo "vivarium: $*" >&2; exit 1; }
+say() { "$prefix/lib/vivarium/vivarium" panel "$1" 2>/dev/null; }
+show() { say '{"shown": true}' >/dev/null; }
+on_omarchy() { command -v omarchy-shell >/dev/null; }
+pictured() { [[ $(readlink "$current") == "$stills"/* ]]; }     # is a picture of it the wallpaper of Omarchy?
+
+# Omarchy's shell only looks for panels in the home. A link there is enough, for the next versions too.
+place_panel() {
+  on_omarchy || return 0
+  local code=$prefix/share/vivarium/$panel
+  # Written again, even the same, it would make the shell load all its panels again, and close ours.
+  if [[ $(readlink "$link") != "$code" && ( -L $link || ! -e $link ) ]]; then
+    mkdir -p "${link%/*}"
+    ln -sfn "$code" "$link"
+  fi
+  omarchy-shell -q shell rescanPlugins
+  omarchy bar put "$panel" --section right >/dev/null
+}
+
+on() {
+  [[ ! -e ${XDG_RUNTIME_DIR-}/omarchy-tiny ]] || fail "it stays out of Omarchy's Tiny mode, and comes back after it"
+  # The first time, while it has no folder for its pictures yet, it joins the session and the bar. After that, you decide:
+  # the switch is in the panel.
+  if ! on_omarchy || [[ ! -d $stills ]]; then
+    systemctl --user -q enable "$unit" || fail "can't start with the session"
+    systemctl --user -q is-active graphical-session.target ||
+      echo "vivarium: this desktop doesn't tell systemd that its session starts. Add \`vivarium on\` to what it runs at login." >&2
+    place_panel
+  fi
+  show && return
+  systemctl --user -q reset-failed "$unit" 2>/dev/null
+  systemctl --user start "$unit"
+  for _ in {1..50}; do show && return; sleep .1; done
+  give_back
+  local why="it doesn't start. To know why: journalctl --user -u vivarium -n 20"
+  # Nobody reads the errors of the launcher or of the panel. A critical notification waits until the panel closes.
+  [[ -t 2 ]] || omarchy-notification-send -u critical -i vivarium Vivarium "$why" 2>/dev/null
+  fail "$why"
+}
+off() {
+  # Omarchy remembers which wallpaper to show. Elsewhere, only the service can: asleep, it would wake at the next update.
+  on_omarchy || { systemctl --user -q disable --now "$unit"; return; }
+  say '{"shown": false}' >/dev/null || { pictured || fail "it isn't running"; give_back; }
+}
+
+# Without the program, its last picture stays on the desktop, frozen: put the wallpaper you had before in its place.
+give_back() {
+  if pictured; then
+    local before
+    before=$(cat "$stills/previous-$(cat "${current%/*}/theme.name")" 2>/dev/null)
+    # Omarchy's shell reads this link once, as it starts. If it has just done so, it has to know our picture before it can leave it.
+    [[ ! -f $before ]] || ln -nsf "$before" "$current"
+    for _ in {1..50}; do [[ -n $(omarchy-shell shell selectedBackground 2>/dev/null) ]] && break; sleep .2; done
+    pictured && say '{}' >/dev/null && return          # started meanwhile, it looks after its wallpaper itself
+    if [[ -f $before ]]; then omarchy-theme-bg-set "$before"; else omarchy-theme-bg-next; fi
+    for _ in {1..50}; do pictured || break; sleep .1; done
+  fi
+  pictured || rm -f "$stills"/vivarium-*.png         # Omarchy remembers the last wallpaper of each theme
+}
+
+# Called by its own unit, as the session opens and when the vivarium fails for good: the wallpaper you had before comes back.
+login() {
+  for _ in {1..60}; do
+    say '{}' >/dev/null && return
+    [[ $(systemctl --user is-active "$unit") != @(inactive|failed) ]] || break
+    sleep .5
+  done
+  give_back
+}
+
+open_panel() {
+  on_omarchy || return 0
+  for _ in {1..20}; do
+    [[ $(omarchy-shell shell summon "$panel" 2>/dev/null) == ok ]] && return
+    sleep .1
+  done
+}
+
+remove() {
+  systemctl --user -q disable --now "$unit" 2>/dev/null
+  if on_omarchy; then
+    give_back
+    [[ ! -L $link ]] || omarchy plugin remove "$panel" --yes
+  fi
+  rm -rf "$stills"
+  # No package manager would take away what install.sh has put in the home, and it would hide the package.
+  if [[ $prefix == "$(realpath -m "$HOME/.local")" ]]; then
+    rm -rf "$prefix"/{lib,share}/vivarium "$prefix/bin/vivarium" "$prefix/share/applications/vivarium.desktop" \
+      "$prefix"/share/icons/hicolor/*/apps/vivarium.png "$prefix"/share/systemd/user/{,graphical-session.target.wants/}vivarium{,-login}.service
+    systemctl --user daemon-reload
+  fi
+  echo "Vivarium has left your session. Your settings stay in ${XDG_CONFIG_HOME:-$HOME/.config}/vivarium."
+}
+
+case ${1-} in
+  '') on; place_panel; open_panel ;;
+  on) on ;;
+  off) off ;;
+  toggle) if [[ $(say '{}') == *'"shown":true'* ]]; then off; else on; fi ;;
+  pause)
+    state=$(say '{}') || fail "it isn't running"
+    if [[ $state == *'"paused":true'* ]]; then say '{"paused": false}'; else say '{"paused": true}'; fi >/dev/null ;;
+  set) say '{}' >/dev/null || fail "it isn't running"; say "${2-}" || fail "set needs settings, such as '{\"speed\": 2}'" ;;
+  login) login ;;
+  remove) remove ;;
+  shot | film | census | size | portraits | previews) exec "$prefix/lib/vivarium/vivarium" "$@" ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

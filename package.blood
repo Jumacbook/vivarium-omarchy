@@ -1,0 +1,21 @@
+/// A living wallpaper for Omarchy. `vivarium.blood`, `population.blood`, `behaviours.blood`, `species.blood` and `ground.blood`
+/// are the simulation, `surface.blood` tracks drawing coordinates: the same files as on macOS.
+/// The C files are the Linux parts. `build.sh` generates the Wayland protocols they include.
+Package {
+    name: "vivarium"
+    version: "1.0.0"
+    entry: "vivarium.main"
+    ffi: Ffi {
+        symbols: ["viv_*"]
+        linux: Link {
+            c_sources: [
+                "host_linux.c", "loop.c", "control.c", "hyprland.c", "omarchy.c", "render_gl.c", "shot.c"
+                "build/viewporter.c", "build/wlr-layer-shell-unstable-v1.c", "build/xdg-output-unstable-v1.c"
+                "build/xdg-shell.c", "build/cursor-shape-v1.c", "build/tablet-v2.c"
+            ]
+            include_dirs: [".", "build"]
+            c_flags: ["-std=c23", "-D_GNU_SOURCE", "-DWL_EGL_PLATFORM", "-fsigned-char", "-pthread"]
+            libs: ["wayland-client", "wayland-egl", "EGL", "GLESv2", "png", "json-c", "m"]
+        }
+    }
+}

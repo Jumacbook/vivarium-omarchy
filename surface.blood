@@ -1,0 +1,78 @@
+/// Drawing coordinates only. Changing a creature's mass or direction must not
+/// reset the pattern on every particle, or change the forces in the simulation.
+namespace vivarium
+
+@derive(Copy)
+struct Pose { x: f32, y: f32, hx: f32, hy: f32, scale: f32 }
+const UNSET: Pose = Pose { x: 0.0, y: 0.0, hx: 1.0, hy: 0.0, scale: 0.0 }
+
+/// A particle's offset and scaled local axes. A departing particle keeps its
+/// own snapshot, even after its old crew slot is reused.
+@derive(Copy)
+struct Surface { dx: f32, dy: f32, hx: f32, hy: f32 }
+const BARE: Surface = Surface { dx: 0.0, dy: 0.0, hx: 1.0, hy: 0.0 }
+
+fn scale_of(me: Crew) -> f32 {
+    if me.kind != JELLY { return 1.0 }
+    2.65 / std.num.clamp(me.spread, 2.04 * 2.04, 3.32 * 3.32).sqrt()
+}
+
+fn pose_of(me: Crew) -> Pose {
+    if me.pose.scale > 0.0 { return me.pose }
+    Pose { x: me.x, y: me.y, hx: me.hx, hy: me.hy, scale: scale_of(me) }
+}
+
+/// Follow the centre across the shortest wrapped distance. Limit sudden changes
+/// after a division, but let a swimming body carry its pattern along.
+fn follow_surfaces(mut w: World, dt: f32) {
+    let follow = dt / (0.38 + dt)
+    for c in 1..w.crews.len() {
+        let me = w.crews[c]
+        if me.size == 0 { continue }
+        let p = pose_of(me)
+        let dx = gap(me.x, p.x, w.w)
+        let dy = gap(me.y, p.y, w.h)
+        let distance = (dx * dx + dy * dy).sqrt()
+        let part = std.num.min(follow, 1.35 * dt / std.num.max(distance, 0.001))
+        // The centre above is from before integration. Apply the body's
+        // actual translation now, outside the smoothing used for shape changes.
+        p.x = wrap(p.x + dx * part + me.carry_x, w.w)
+        p.y = wrap(p.y + dy * part + me.carry_y, w.h)
+        // Rotate along the short arc. Linear interpolation collapses the axes
+        // when the two daughters start swimming in opposite directions.
+        let cross = p.hx * me.hy - p.hy * me.hx
+        let dot = p.hx * me.hx + p.hy * me.hy
+        let side = if cross < 0.0 { -1.0 } else { 1.0 }
+        // On a stretched or freshly torn body a small turn sweeps a long arc
+        // at the tips. Bound that travel too, in world units per time step.
+        let reach = std.num.max(4.0, distance + 1.5 * std.num.max(me.spread, 0.0).sqrt())
+        let limit = 3.0 * dt / reach
+        let angle = if dot < 0.0 { side * limit } else { std.num.clamp(cross * follow, -limit, limit) }
+        let x = p.hx * angle.cos() - p.hy * angle.sin()
+        let y = p.hx * angle.sin() + p.hy * angle.cos()
+        let length = std.num.max((x*x + y*y).sqrt(), 0.0001)
+        p.hx = x / length
+        p.hy = y / length
+        p.scale += std.num.clamp((scale_of(me) - p.scale) * follow, -limit, limit)
+        w.crews[c].pose = p
+    }
+}
+
+fn surface_at(w: World, i: u64, pos: (f32, f32), ease: f32) -> Surface {
+    let c = w.crew[i].to_u64()
+    let fading = ease < 1.0 && !loose(w.was[i].to_u64())
+    if c == 0 { return if fading { w.previous[i] } else { BARE } }
+    let me = w.crews[c]
+    let p = pose_of(me)
+    let spin = w.time * w.nature[CLEANER].spin
+    let hx = if me.kind == CLEANER { spin.cos() } else { p.hx * p.scale }
+    let hy = if me.kind == CLEANER { spin.sin() } else { p.hy * p.scale }
+    let dx = gap(pos.0, p.x, w.w)
+    let dy = gap(pos.1, p.y, w.h)
+    if !fading { return Surface { dx, dy, hx, hy } }
+    let old = w.previous[i]
+    Surface {
+        dx: old.dx + (dx - old.dx) * ease, dy: old.dy + (dy - old.dy) * ease
+        hx: old.hx + (hx - old.hx) * ease, hy: old.hy + (hy - old.hy) * ease
+    }
+}

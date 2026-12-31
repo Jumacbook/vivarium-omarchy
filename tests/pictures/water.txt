@@ -1,0 +1,1 @@
+1914: plankton 84(0) flowers 316(12) grazers 266(7) hunters 119(4) cleaners 163(4) anemones 164(4) minnows 90(7) giants 220(3) jellyfish 94(3) mimics 61(3) fireflies 57(4) corals 114(4) parasites 36(3) remains 130(0)

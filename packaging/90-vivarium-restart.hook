@@ -1,0 +1,9 @@
+[Trigger]
+Operation = Upgrade
+Type = Package
+Target = vivarium
+
+[Action]
+Description = Restarting the running vivariums...
+When = PostTransaction
+Exec = /usr/lib/vivarium/in-sessions systemctl --user try-restart vivarium.service

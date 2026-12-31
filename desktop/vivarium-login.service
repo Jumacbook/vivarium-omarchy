@@ -1,0 +1,13 @@
+[Unit]
+Description=The wallpaper you had before, if Vivarium isn't running
+PartOf=graphical-session.target
+After=graphical-session.target vivarium.service
+ConditionEnvironment=WAYLAND_DISPLAY
+# As for Vivarium itself, which comes back after Tiny mode.
+ConditionPathExists=!%t/omarchy-tiny
+
+[Service]
+Type=oneshot
+# Not when the vivarium failed because the session itself is over.
+ExecCondition=/usr/bin/systemctl --user -q is-active graphical-session.target
+ExecStart="@PREFIX@/bin/vivarium" login

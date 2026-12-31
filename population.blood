@@ -1,0 +1,208 @@
+/// Initial population and manual changes. Ordinary births and deaths belong to World.step.
+namespace vivarium
+
+/// A world with the first `species` names in the table.
+pub fn World.new(w: f32, h: f32, count: u64, species: u64, seed: u32) -> World {
+    World.with_species(w, h, count, first_species(species), seed)
+}
+
+/// A bit of each selected species, and fewer mouths higher up the food chain.
+pub fn World.with_species(w: f32, h: f32, count: u64, mask: u64, seed: u32) -> World {
+    let world = World.empty(w, h, seed)
+    world.species_mask = mask
+    let turns: [u64; 18] = [FLOWER, GRAZER, PLANKTON, HUNTER, ANEMONE, MINNOW, CLEANER, FLOWER, JELLY, GIANT, PLANKTON, GRAZER, MINNOW, FLOWER, MIMIC, FIREFLY, CORAL, PARASITE]
+    // Preserve the original rotation and random stream when all newcomers are off.
+    let extended = mask > first_species(JELLY)
+    let period: u64 = if extended { 18 } else { 14 }
+    let i: u64 = 0
+    while world.x.len() < count {
+        let kind = if selected(mask, turns[i % period]) { turns[i % period] } else { PLANKTON }
+        // In the smallest worlds leave room for the last species in the rotation, too.
+        let slot = if extended { turns[i % period] } else { kind }
+        let size = if extended && count < 570 {
+            // Reserve enough matter for the last selected species even at 300 particles.
+            if loose(slot) { 15 } else { NATURE[slot].split * 35 / 100 }
+        } else if loose(slot) { 26 } else if count < 400 { NATURE[slot].split / 2 } else { NATURE[slot].split * 7 / 10 }
+        let place = roomiest(mut world)
+        world.clump(place.0, place.1, kind, std.num.min(size, count - world.x.len()))
+        i += 1
+    }
+    world
+}
+
+/// Prefer open water away from other bodies and walls.
+fn roomiest(mut w: World) -> (f32, f32) {
+    let place: (f32, f32) = (0.0, 0.0)
+    let best: f32 = -1.0
+    for _ in 0..12 {
+        let x = w.dice.between(0.0, w.w)
+        let y = w.dice.between(0.0, w.h)
+        let closest: f32 = 1.0e9
+        if w.ground.any {
+            let wall = w.ground.feel(x * w.ground.cols.to_f32() / w.w, y * w.ground.rows.to_f32() / w.h)
+            if wall.0 > 0.0 { closest = 1.0 - wall.0 }
+        }
+        for c in 1..w.crews.len() {
+            if w.crews[c].size == 0 { continue }
+            let dx = gap(w.crews[c].x, x, w.w)
+            let dy = gap(w.crews[c].y, y, w.h)
+            closest = std.num.min(closest, dx * dx + dy * dy)
+        }
+        if closest > best { best = closest; place = (x, y) }
+    }
+    place
+}
+
+/// Apply a change of selection even while paused. Recycle the matter of hidden creatures and
+/// finish any colour transitions from them, so they neither show up nor keep hunting.
+pub fn World.set_species(mut w: World, mask: u64) {
+    let before = w.species_mask
+    if mask == before { return }
+    w.species_mask = mask
+    if (before & mask) != before {
+        for i in 0..w.x.len() {
+            let kind = w.kind[i].to_u64()
+            if !loose(kind) && !selected(mask, kind) { drop(mut w, i) }
+            let was = w.was[i].to_u64()
+            if !loose(was) && !selected(mask, was) {
+                w.was[i] = w.kind[i]
+                w.turn[i] = 1.0
+            }
+        }
+    }
+    w.seed_missing(mask ^ before)
+}
+
+/// A quick off/on can leave the final selection unchanged while the desktop is
+/// hidden. Only an explicit check may restart a missing lineage, once.
+fn World.seed_missing(mut w: World, requested: u64) {
+    for k in FLOWER..REMAINS {
+        if selected(requested & w.species_mask, k) && w.count[k] == 0 { introduce(mut w, k) }
+    }
+}
+
+/// Give a newly checked species a first creature straight away, even in a sparse world.
+/// Take loose grains first, then spare matter from abundant species if necessary.
+fn introduce(mut w: World, kind: u64) {
+    let n = w.x.len()
+    if n == 0 { return }
+    // Prefer a free grain away from the hidden margins of the wallpaper.
+    let at = (w.dice.between(0.0, 0.9999) * n.to_f32()).to_u64()
+    for _ in 0..n {
+        if loose(w.kind[at].to_u64()) && w.x[at] > 0.1 * w.w && w.x[at] < 0.9 * w.w
+            && w.y[at] > 0.1 * w.h && w.y[at] < 0.9 * w.h { break }
+        at = (at + 1) % n
+    }
+    let x = w.x[at]
+    let y = w.y[at]
+    let size = w.nature[kind].split / 2
+    for pass in 0..2 {
+        let i = w.x.len()
+        while i > 0 && n - w.x.len() < size {
+            i -= 1
+            let k = w.kind[i].to_u64()
+            if loose(k) || (pass == 1 && w.count[k] > w.nature[k].split / 2) { w.remove(i) }
+        }
+    }
+    let used = n - w.x.len()
+    if used > 0 {
+        w.clump(x, y, kind, used)
+        w.target -= used
+    }
+}
+
+/// Take particles from one body (or from loose grains for crew zero).
+fn trim(mut w: World, crew: u64, amount: u64) {
+    let left = amount
+    // Particles are sorted by position. Start at a random cell to avoid emptying one edge.
+    let i = (w.dice.between(0.0, 0.9999) * w.x.len().to_f32()).to_u64()
+    while left > 0 {
+        if i >= w.x.len() { i = 0 }
+        if w.crew[i].to_u64() == crew { w.remove(i); left -= 1 } else { i += 1 }
+    }
+}
+
+/// A long sweep of the slider can change several bodies per frame.
+pub fn World.adjust_population(mut w: World) {
+    let distance = std.num.max(w.x.len(), w.target) - std.num.min(w.x.len(), w.target)
+    for _ in 0..(1 + distance / 700) {
+        if w.x.len() == w.target { break }
+        if w.x.len() > w.target { retire_one(mut w) }
+        else if w.species_mask != 0 { recruit(mut w) }
+        else { break }
+    }
+}
+
+/// Prefer a species over its share, sparing the last member of each herd.
+fn retire_one(mut w: World) {
+    let n = w.x.len()
+    let grains = w.count[PLANKTON] + w.count[REMAINS]
+    let excess = n - w.target
+    let retire: u64 = 0
+    let most: f32 = 0.0
+    for c in 1..w.crews.len() {
+        let me = w.crews[c]
+        if me.size == 0 || w.count[me.kind] == me.size { continue }
+        let share = w.count[me.kind].to_f32() / w.nature[me.kind].room
+        if share > most { most = share; retire = c }
+    }
+    if retire > 0 && grains <= n / 3 {
+        trim(mut w, retire, std.num.min(excess, w.crews[retire].size))
+    } else if grains > 0 {
+        trim(mut w, 0, std.num.min(grains, std.num.min(excess, 1 + n / 100)))
+    } else {
+        for c in 1..w.crews.len() {
+            if w.crews[c].size > w.nature[w.crews[c].kind].split / 3 {
+                trim(mut w, c, 1)
+                break
+            }
+        }
+    }
+}
+
+/// More matter requested by the slider. Only enlarge surviving populations.
+/// Reintroducing an extinct species takes an explicit selection in the panel.
+fn recruit(mut w: World) {
+    let kind = PLANKTON
+    let least: f32 = 1.0e9
+    for k in FLOWER..REMAINS {
+        if !selected(w.species_mask, k) || w.count[k] == 0 { continue }
+        let share = w.count[k].to_f32() / w.nature[k].room
+        if share < least { least = share; kind = k }
+    }
+    if kind == PLANKTON {
+        let place = roomiest(mut w)
+        w.grow(0, place.0, place.1, PLANKTON, std.num.min(w.target - w.x.len(), 26))
+        return
+    }
+    let size = w.nature[kind].split * 6 / 10
+    let extra = std.num.min(w.target - w.x.len(), size)
+    if extra * 4 < w.nature[kind].split {
+        // A fine adjustment should grow an existing body, not create a nonviable fragment.
+        for c in 1..w.crews.len() {
+            let me = w.crews[c]
+            if me.kind == kind && me.size > 0 {
+                w.grow(c, me.x, me.y, kind, extra)
+                return
+            }
+        }
+    }
+    let place = roomiest(mut w)
+    let c = w.found(kind, place.0, place.1)
+    w.grow(c, place.0, place.1, kind, extra)
+}
+
+/// Scatters a few loose grains around a point, as plankton.
+pub fn World.feed(mut w: World, x: f32, y: f32) {
+    let first = (w.dice.between(0.0, 0.9999) * w.x.len().to_f32()).to_u64()
+    for k in 0..w.x.len() {
+        let i = (first + k) % w.x.len()
+        if loose(w.kind[i].to_u64()) && w.turn[i] >= 1.0 {
+            become(mut w, i, PLANKTON)
+            w.x[i] = wrap(x + w.dice.between(-3.0, 3.0), w.w)
+            w.y[i] = wrap(y + w.dice.between(-3.0, 3.0), w.h)
+            w.lag_x[i] = 0.0; w.lag_y[i] = 0.0
+            return
+        }
+    }
+}

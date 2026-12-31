@@ -1,0 +1,1128 @@
+/// A small ecosystem on a torus. Pure Blood: no window, no GPU, no system calls.
+///
+/// - Bodies follow Particle Lenia (Mordvintsev, Niklasson, Randazzo): a particle feels its own
+///   creature through a ring-shaped kernel, and moves to where the crowding is the one it likes.
+/// - Senses follow the idea of Flow Lenia (Plantec et al.): every species spreads a smell over a
+///   grid, and the others swim up or down its slope.
+/// - Matter goes round. Flowers filter plankton, grazers eat flowers, hunters eat grazers, and so on
+///   (`DIET` in `species.blood`). All of them leave remains behind: cleaners eat those, and what they
+///   miss turns back into plankton.
+/// - A creature is its size: it grows by eating, shrinks by living, splits in two when big and falls
+///   apart when too small.
+/// - Walls (`ground.blood`) stop bodies and smells alike, so a scent leads around them.
+namespace vivarium
+
+/// World time between two steps. The wallpaper plays 6 units a second.
+pub const DT: f32 = 0.2
+/// Two particles further apart than this ignore each other. Every ring must end before it.
+pub const REACH: f32 = 5.8
+/// Closer than this, a hungry mouth hurts its prey.
+const BITE: f32 = 3.8
+/// Distance under which two creatures push apart: they touch but never mix.
+const APART: f32 = 3.1
+/// The same for a grain near a creature. The creature doesn't feel it: grains sink into its skin.
+const SINK: f32 = 1.7
+const TOP_SPEED: f32 = 3.0
+/// Share of its delay that a drawn particle makes up for at each step.
+const CATCH: f32 = 0.35
+/// Side of a smell cell.
+const SNIFF: f32 = 2.0
+/// How long a particle takes to change colour when its matter changes hands. In world time: 6 units a second.
+const TURN: f32 = 6.0
+/// How long remains last on average before plankton grows on them.
+const SPROUT: f32 = 170.0
+/// Prey rarer than this share of the world hides well: few bites succeed.
+const SCARCE: f32 = 0.08
+const TAU: f32 = 6.2831855
+
+/// Saved tool IDs match host.h, independently of the order of the buttons.
+const PUSH: u64 = 0
+const GATHER: u64 = 1
+const FEED: u64 = 2
+const DRAW: u64 = 3
+const NUDGE: u64 = 5
+
+/// The mouse. `force` goes from 0, absent, to 1; `vx`, `vy` is its velocity.
+@derive(Copy)
+pub struct Hand { pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub force: f32, pub tool: u64 }
+pub const AWAY: Hand = Hand { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, force: 0.0, tool: PUSH }
+
+/// One creature. Number 0 isn't one: all the loose grains belong to it.
+@derive(Copy)
+pub struct Crew {
+    pub kind: u64
+    /// Particles it is made of. 0 means the slot is free.
+    pub size: u64
+    pub x: f32
+    pub y: f32
+    /// Unit vector, and how hard it swims that way.
+    pub hx: f32
+    pub hy: f32
+    pub speed: f32
+    pub hunger: f32
+    /// Extra spacing from body mass, computed once per creature each step.
+    spacing: f32
+    /// Distance the body can stretch before the outer particles pull back.
+    free_radius: f32
+    /// Mean distance of its particles to the centre, squared.
+    pub spread: f32
+    pose: Pose
+    /// Mean displacement of a nudged body this step, after contact with walls.
+    carry_x: f32
+    carry_y: f32
+    /// Matter it owes to the world: at 1 it leaves a particle behind.
+    debt: f32
+    phase: f32
+    /// The halo of a firefly (positive) or the concealment of a mimic (negative).
+    signal: f32
+    clock: f32
+    /// A parasite and its host must both remember the same link.
+    partner: u64
+    drift_x: f32
+    drift_y: f32
+    /// A fixed offset gives each cleaner its own orientation as it turns.
+    pad_phase: (f32, f32)
+    /// Sums over its particles: offsets to the centre and their products.
+    sx: f32
+    sy: f32
+    sxx: f32
+    sxy: f32
+    syy: f32
+    /// Its rearmost mature particle (or the particle count if none), and its offset.
+    tail: u64
+    behind: f32
+}
+
+/// Particles are kept sorted by grid cell, so neighbours are neighbours in memory too.
+pub struct World {
+    pub w: f32
+    pub h: f32
+    pub time: f32
+    pub nature: [Body; 14]
+    /// Which species may live here, and how many particles in all.
+    species_mask: u64
+    pub target: u64
+    pub ground: Ground
+    /// Strength of the swell that rocks everything, for a world under water.
+    pub swell: f32
+    tastes: Vec<f32>
+    pub x: Vec<f32>
+    pub y: Vec<f32>
+    pub kind: Vec<u8>
+    pub crew: Vec<u32>
+    /// The species it was before, and how far it is from it: 0 just changed, 1 done.
+    pub was: Vec<u8>
+    pub turn: Vec<f32>
+    previous: Vec<Surface>
+    spare_surface: Vec<Surface>
+    /// How far it is from being eaten: 1 is the end.
+    pub wound: Vec<f32>
+    vx: Vec<f32>
+    vy: Vec<f32>
+    /// From where a particle is to where it's drawn: a smoothed position that trails a little behind.
+    /// Packed particles tremble from one step to the next, and this hides it.
+    lag_x: Vec<f32>
+    lag_y: Vec<f32>
+    pub crews: Vec<Crew>
+    /// Particles of each species.
+    pub count: [u64; 14]
+    cols: u64
+    rows: u64
+    start: Vec<u64>
+    cell: Vec<u64>
+    order: Vec<u64>
+    spare: Vec<f32>
+    spare_kind: Vec<u8>
+    spare_crew: Vec<u32>
+    tables: Tables
+    smell_cols: u64
+    smell_rows: u64
+    smell: Vec<f32>
+    spare_smell: Vec<f32>
+    /// 1 where a wall stops smells.
+    shut: Vec<f32>
+    dice: Dice
+}
+
+/// Laid out for vector loads. `jaw` holds one block per species: how much each particle hurts it.
+/// `LANES` unused particles close every block.
+struct Tables { x: Vec<f32>, y: Vec<f32>, crew: Vec<f32>, jaw: Vec<f32> }
+const LANES: u64 = 8
+/// Loaded at `LANES - n`, this keeps the first `n` lanes.
+const KEEP: [f32; 16] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+/// A small xorshift generator: the same seed always gives the same world.
+@derive(Copy)
+pub struct Dice { s: u32 }
+
+@overflow(wrap)
+pub fn Dice.new(seed: u32) -> Dice {
+    let d = Dice { s: (seed + 1) * 0x9E3779B1 | 1 }
+    for _ in 0..4 { let _ = d.between(0.0, 1.0) }
+    d
+}
+
+@overflow(wrap)
+pub fn Dice.between(mut d: Dice, low: f32, high: f32) -> f32 {
+    let a = d.s ^ (d.s << 13)
+    let b = a ^ (a >> 17)
+    d.s = b ^ (b << 5)
+    low + (high - low) * ((d.s >> 8).to_f32() / 16777216.0)
+}
+
+pub fn World.empty(w: f32, h: f32, seed: u32) -> World {
+    let smell_cols = std.num.max((w / SNIFF).to_u64(), 4)
+    let smell_rows = std.num.max((h / SNIFF).to_u64(), 4)
+    let tastes: Vec<f32> = []
+    for a in 0..KINDS { for b in 0..KINDS { tastes.push(taste(a, b)) } }
+    let world = World {
+        w, h, time: 0.0, nature: NATURE, species_mask: first_species(4), target: 0, ground: Ground.new(w, h), swell: 0.0, tastes: move tastes, x: [], y: [], kind: [], crew: [], was: [], turn: [], wound: [], vx: [], vy: [], lag_x: [], lag_y: []
+        crews: [], count: [0; 14], previous: [], spare_surface: []
+        cols: std.num.max((w / REACH).to_u64(), 4), rows: std.num.max((h / REACH).to_u64(), 4)
+        start: [], cell: [], order: [], spare: [], spare_kind: [], spare_crew: []
+        tables: Tables { x: [], y: [], crew: [], jaw: [] }
+        smell_cols, smell_rows
+        smell: Vec.filled<f32>(KINDS * smell_cols * smell_rows, 0.0), spare_smell: Vec.filled<f32>(smell_cols * smell_rows, 0.0)
+        shut: Vec.filled<f32>(smell_cols * smell_rows, 0.0)
+        dice: Dice.new(seed ^ 0x5bd1e995)
+    }
+    let _ = world.found(REMAINS, 0.0, 0.0)
+    world
+}
+
+/// A new, still empty creature; its number.
+fn World.found(mut w: World, kind: u64, x: f32, y: f32) -> u64 {
+    let angle = w.dice.between(0.0, TAU)
+    let c = Crew { kind, signal: 0.0, clock: if kind == FIREFLY { angle } else { 0.0 }, partner: 0, drift_x: 0.0, drift_y: 0.0, pose: UNSET, carry_x: 0.0, carry_y: 0.0, size: 0, x, y, hx: angle.cos(), hy: angle.sin(), speed: 0.0, hunger: 0.5, spacing: 0.0, free_radius: 0.0, spread: 0.0, debt: w.dice.between(0.0, 1.0)
+        pad_phase: (angle.cos(), angle.sin()), phase: w.dice.between(0.0, TAU), sx: 0.0, sy: 0.0, sxx: 0.0, sxy: 0.0, syy: 0.0, tail: w.x.len(), behind: 0.0 }
+    for i in 1..w.crews.len() {
+        if w.crews[i].size == 0 { w.crews[i] = c; return i }
+    }
+    w.crews.push(c)
+    w.crews.len() - 1
+}
+
+/// `size` particles of one species in a loose clump: one new creature.
+pub fn World.clump(mut w: World, cx: f32, cy: f32, kind: u64, size: u64) {
+    let c = if loose(kind) { 0 } else { w.found(kind, wrap(cx, w.w), wrap(cy, w.h)) }
+    w.grow(c, cx, cy, kind, size)
+    w.target += size
+}
+
+fn World.grow(mut w: World, c: u64, cx: f32, cy: f32, kind: u64, size: u64) {
+    for _ in 0..size {
+        let angle = w.dice.between(0.0, TAU)
+        let far = w.dice.between(0.0, 1.0).sqrt() * 0.7 * size.to_f32().sqrt()
+        w.add(cx + angle.cos() * far, cy + angle.sin() * far, kind, c)
+    }
+}
+
+fn World.add(mut w: World, x: f32, y: f32, kind: u64, crew: u64) {
+    w.x.push(wrap(x, w.w)); w.y.push(wrap(y, w.h))
+    w.kind.push(kind.to_u8()); w.crew.push(crew.to_u32()); w.was.push(kind.to_u8()); w.turn.push(1.0)
+    w.previous.push(BARE); w.spare_surface.push(BARE)
+    w.wound.push(0.0); w.vx.push(0.0); w.vy.push(0.0); w.lag_x.push(0.0); w.lag_y.push(0.0)
+    w.cell.push(0); w.order.push(0); w.spare.push(0.0); w.spare_kind.push(0); w.spare_crew.push(0)
+    w.count[kind] += 1
+    w.crews[crew].size += 1
+}
+
+/// An absent species skips diffusion. Clear its trail once, so a later
+/// introduction cannot send predators after a long-extinct population.
+fn lose_particle(mut w: World, kind: u64) {
+    w.count[kind] -= 1
+    if w.count[kind] == 0 {
+        let cells = w.smell_cols * w.smell_rows
+        for i in 0..cells { w.smell[kind * cells + i] = 0.0 }
+    }
+}
+
+/// Takes particle `i` out of the world.
+fn World.remove(mut w: World, i: u64) {
+    let kind = w.kind[i].to_u64()
+    lose_particle(mut w, kind)
+    w.crews[w.crew[i].to_u64()].size -= 1
+    let n = w.x.len() - 1
+    w.x[i] = w.x[n]; w.y[i] = w.y[n]; w.kind[i] = w.kind[n]; w.crew[i] = w.crew[n]; w.was[i] = w.was[n]
+    w.turn[i] = w.turn[n]; w.wound[i] = w.wound[n]; w.vx[i] = w.vx[n]; w.vy[i] = w.vy[n]; w.lag_x[i] = w.lag_x[n]; w.lag_y[i] = w.lag_y[n]
+    w.previous[i] = w.previous[n]
+    let _ = w.previous.pop() ?? BARE
+    let _ = w.spare_surface.pop() ?? BARE
+    let _ = w.x.pop() ?? 0.0
+    let _ = w.y.pop() ?? 0.0
+    let _ = w.kind.pop() ?? 0
+    let _ = w.crew.pop() ?? 0
+    let _ = w.was.pop() ?? 0
+    let _ = w.turn.pop() ?? 0.0
+    let _ = w.wound.pop() ?? 0.0
+    let _ = w.vx.pop() ?? 0.0
+    let _ = w.vy.pop() ?? 0.0
+    let _ = w.lag_x.pop() ?? 0.0
+    let _ = w.lag_y.pop() ?? 0.0
+    let _ = w.cell.pop() ?? 0
+    let _ = w.order.pop() ?? 0
+    let _ = w.spare.pop() ?? 0.0
+    let _ = w.spare_kind.pop() ?? 0
+    let _ = w.spare_crew.pop() ?? 0
+}
+
+/// `v` brought back into `0..size`, for a `v` at most one size away.
+@inline
+fn wrap(v: f32, size: f32) -> f32 {
+    let r = if v < 0.0 { v + size } else if v >= size { v - size } else { v }
+    if r >= 0.0 && r < size { r } else { 0.0 }
+}
+
+/// Shortest way from `b` to `a` on a circle of length `size`.
+@inline
+fn gap(a: f32, b: f32, size: f32) -> f32 {
+    let d = a - b
+    if d > size * 0.5 { d - size } else if d < -size * 0.5 { d + size } else { d }
+}
+
+/// Puts `v` in the given order.
+fn reorder(mut v: Vec<f32>, order: Vec<u64>, mut spare: Vec<f32>) {
+    for i in 0..v.len() { spare[i] = v[order[i]] }
+    for i in 0..v.len() { v[i] = spare[i] }
+}
+fn reorder_kinds(mut v: Vec<u8>, order: Vec<u64>, mut spare: Vec<u8>) {
+    for i in 0..v.len() { spare[i] = v[order[i]] }
+    for i in 0..v.len() { v[i] = spare[i] }
+}
+fn reorder_crews(mut v: Vec<u32>, order: Vec<u64>, mut spare: Vec<u32>) {
+    for i in 0..v.len() { spare[i] = v[order[i]] }
+    for i in 0..v.len() { v[i] = spare[i] }
+}
+
+/// Counting sort of the particles by grid cell.
+fn sort(mut w: World) {
+    let n = w.x.len()
+    let cells = w.cols * w.rows
+    w.start.clear()
+    for _ in 0..(cells + 1) { w.start.push(0) }
+    let sx = w.cols.to_f32() / w.w
+    let sy = w.rows.to_f32() / w.h
+    for i in 0..n {
+        let cx = std.num.min((w.x[i] * sx).to_u64(), w.cols - 1)
+        let cy = std.num.min((w.y[i] * sy).to_u64(), w.rows - 1)
+        let c = cy * w.cols + cx
+        w.cell[i] = c
+        w.start[c + 1] += 1
+    }
+    for c in 0..cells { w.start[c + 1] += w.start[c] }
+    // Walking backwards fills each cell from its end and leaves `start` one cell ahead.
+    for k in 0..n {
+        let i = n - 1 - k
+        let c = w.cell[i]
+        w.start[c + 1] -= 1
+        w.order[w.start[c + 1]] = i
+    }
+    for c in 0..cells { w.start[c] = w.start[c + 1] }
+    w.start[cells] = n
+    for i in 0..n { w.spare_surface[i] = w.previous[w.order[i]] }
+    std.mem.swap(mut w.previous, mut w.spare_surface)
+    reorder(mut w.x, w.order, mut w.spare)
+    reorder(mut w.y, w.order, mut w.spare)
+    reorder(mut w.turn, w.order, mut w.spare)
+    reorder(mut w.wound, w.order, mut w.spare)
+    reorder(mut w.lag_x, w.order, mut w.spare)
+    reorder(mut w.lag_y, w.order, mut w.spare)
+    reorder_kinds(mut w.kind, w.order, mut w.spare_kind)
+    reorder_kinds(mut w.was, w.order, mut w.spare_kind)
+    reorder_crews(mut w.crew, w.order, mut w.spare_crew)
+}
+
+/// Finds the centre, spread and tail of every creature.
+fn gather(mut w: World) {
+    for c in 0..w.crews.len() {
+        w.crews[c].size = 0
+        w.crews[c].carry_x = 0.0; w.crews[c].carry_y = 0.0
+        w.crews[c].sx = 0.0; w.crews[c].sy = 0.0
+        w.crews[c].sxx = 0.0; w.crews[c].sxy = 0.0; w.crews[c].syy = 0.0
+        // Sorting and population changes invalidate every previous particle index.
+        w.crews[c].tail = w.x.len()
+        w.crews[c].behind = 1.0e9
+    }
+    for i in 0..w.x.len() {
+        let c = w.crew[i].to_u64()
+        let dx = gap(w.x[i], w.crews[c].x, w.w)
+        let dy = gap(w.y[i], w.crews[c].y, w.h)
+        w.crews[c].size += 1
+        w.crews[c].sx += dx; w.crews[c].sy += dy
+        w.crews[c].sxx += dx * dx; w.crews[c].sxy += dx * dy; w.crews[c].syy += dy * dy
+        let along = dx * w.crews[c].hx + dy * w.crews[c].hy
+        if along < w.crews[c].behind && w.turn[i] >= 1.0 { w.crews[c].behind = along; w.crews[c].tail = i }
+    }
+    for c in 1..w.crews.len() {
+        if w.crews[c].size > 0 {
+            let m = 1.0 / w.crews[c].size.to_f32()
+            let mx = w.crews[c].sx * m
+            let my = w.crews[c].sy * m
+            w.crews[c].x = wrap(w.crews[c].x + mx, w.w)
+            w.crews[c].y = wrap(w.crews[c].y + my, w.h)
+            w.crews[c].sxx = w.crews[c].sxx * m - mx * mx
+            w.crews[c].sxy = w.crews[c].sxy * m - mx * my
+            w.crews[c].syy = w.crews[c].syy * m - my * my
+            w.crews[c].spread = w.crews[c].sxx + w.crews[c].syy
+        }
+    }
+}
+
+/// Spreads every species' smell: fresh scent where its particles are, then a little diffusion and
+/// decay. It carries about 9 units away and lingers a few seconds, so a trail can be followed.
+fn waft(mut w: World) {
+    let cells = w.smell_cols * w.smell_rows
+    let sx = w.smell_cols.to_f32() / w.w
+    let sy = w.smell_rows.to_f32() / w.h
+    for i in 0..w.x.len() {
+        let cx = std.num.min((w.x[i] * sx).to_u64(), w.smell_cols - 1)
+        let cy = std.num.min((w.y[i] * sy).to_u64(), w.smell_rows - 1)
+        let k = w.kind[i].to_u64()
+        let trace = if k == MIMIC { 1.0 + 0.985 * w.crews[w.crew[i].to_u64()].signal } else { 1.0 }
+        w.smell[k * cells + cy * w.smell_cols + cx] += 0.05 * trace
+    }
+    for k in 0..KINDS {
+        if w.count[k] == 0 { continue }
+        let p = k * cells
+        for i in 0..cells { w.spare_smell[i] = w.smell[p + i] }
+        diffuse(w.spare_smell, w.shut, w.smell_cols, w.smell_rows, w.ground.any, mut w.smell, p)
+    }
+}
+
+/// Diffuse eight cells at once. The two wrapped ends and the short tail
+/// use the same sum in the same order, so a change of width never changes the rule.
+fn diffuse(src: [f32], shut: [f32], cols: u64, rows: u64, walls: bool, mut out: [f32], offset: u64) {
+    let factor = std.simd.f32x8.splat(0.198)
+    let one = std.simd.f32x8.splat(1.0)
+    for y in 0..rows {
+        let row = y * cols
+        let up = (y + 1) % rows * cols
+        let down = (y + rows - 1) % rows * cols
+        let x: u64 = 0
+        while x < cols {
+            let i = row + x
+            if x > 0 && x + LANES < cols {
+                let here = std.simd.f32x8.load_slice(src, i)
+                let around = neighbours(src, i, up + x, down + x)
+                let next = (here + around) * factor
+                if walls {
+                    let back = neighbours(shut, i, up + x, down + x)
+                    next = (next + back * here * factor) * (one - std.simd.f32x8.load_slice(shut, i))
+                }
+                std.simd.f32x8.store_slice(next, mut out, offset + i)
+                x += LANES
+            } else {
+                let right = if x + 1 == cols { row } else { i + 1 }
+                let left = if x == 0 { row + cols - 1 } else { i - 1 }
+                let around = src[right] + src[left] + src[up + x] + src[down + x]
+                let next = (src[i] + around) * 0.198
+                if walls {
+                    let back = shut[right] + shut[left] + shut[up + x] + shut[down + x]
+                    next = (next + back * src[i] * 0.198) * (1.0 - shut[i])
+                }
+                out[offset + i] = next
+                x += 1
+            }
+        }
+    }
+}
+
+@inline
+fn neighbours(src: [f32], i: u64, up: u64, down: u64) -> simd<f32, 8> {
+    std.simd.f32x8.load_slice(src, i + 1) + std.simd.f32x8.load_slice(src, i - 1)
+        + std.simd.f32x8.load_slice(src, up) + std.simd.f32x8.load_slice(src, down)
+}
+
+/// Project the terrain onto the current smell grid. Either grid may change independently.
+fn World.wall_up(mut w: World) {
+    let sx = w.ground.cols.to_f32() / w.smell_cols.to_f32()
+    let sy = w.ground.rows.to_f32() / w.smell_rows.to_f32()
+    for y in 0..w.smell_rows {
+        for x in 0..w.smell_cols {
+            let sum: f32 = 0.0
+            for k in 0..4 {
+                let gx = ((x.to_f32() + 0.25 + (k % 2).to_f32() * 0.5) * sx).to_u64()
+                let gy = ((y.to_f32() + 0.25 + (k / 2).to_f32() * 0.5) * sy).to_u64()
+                sum += w.ground.solid[gy % w.ground.rows * w.ground.cols + gx % w.ground.cols]
+            }
+            w.shut[y * w.smell_cols + x] = if sum > 1.4 { 1.0 } else { 0.0 }
+        }
+    }
+}
+
+/// Plans new walls: `OPEN`, `MAZE` or `ROCKS`. They grow, and the old ones melt, as `rise` is called.
+pub fn World.plan(mut w: World, ground: u64) {
+    w.ground.plan(ground, (w.dice.between(0.0, 1.0) * 1.0e6).to_u32())
+    w.ground.moving = true
+}
+
+/// Moves the walls towards what is planned, by at most `by` (1 is all the way).
+pub fn World.rise(mut w: World, by: f32) {
+    w.ground.rise(by)
+    w.ground.settle()
+    w.wall_up()
+}
+
+/// Replaces the walls at once.
+pub fn World.lay(mut w: World, ground: u64) {
+    w.plan(ground)
+    w.rise(1.0)
+}
+
+/// Draws a wall from one point to another, or digs one out.
+pub fn World.draw(mut w: World, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, dig: bool) {
+    w.ground.draw(Stroke { x0: x0 / w.w, y0: y0 / w.h, x1: x1 / w.w, y1: y1 / w.h, r: r / w.h, dig })
+    w.rise(1.0)
+}
+
+/// Plans the maze or the rocks again if the world has become too large or too small for them.
+pub fn World.refit(mut w: World) {
+    if w.ground.suit() { w.ground.paint(); w.ground.moving = true }
+}
+
+/// Gives the world a new size. Creatures and walls stay at the same place in it, in proportion, and
+/// creatures keep their own size and shape: seen from outside, they are what grows or shrinks.
+/// Best done a few percent at a time, so that they can make room for each other.
+pub fn World.resize(mut w: World, width: f32, height: f32) {
+    let sx = width / w.w
+    let sy = height / w.h
+    let next = World.empty(width, height, 1)
+    next.dice = w.dice
+    for i in 0..w.x.len() {
+        // A creature moves as one, by as much as its centre.
+        let me = w.crews[w.crew[i].to_u64()]
+        let held = w.crew[i] > 0
+        let dx = if held { gap(w.x[i], me.x, w.w) } else { 0.0 }
+        let dy = if held { gap(w.y[i], me.y, w.h) } else { 0.0 }
+        w.x[i] = wrap((w.x[i] - dx) * sx + dx, width)
+        w.y[i] = wrap((w.y[i] - dy) * sy + dy, height)
+    }
+    for c in 0..w.crews.len() {
+        let me = w.crews[c]
+        // A zoom translates the drawing origin and the body by the same amount.
+        w.crews[c].pose.x = wrap(me.x * sx + gap(me.pose.x, me.x, w.w), width)
+        w.crews[c].pose.y = wrap(me.y * sy + gap(me.pose.y, me.y, w.h), height)
+        w.crews[c].x = wrap(w.crews[c].x * sx, width); w.crews[c].y = wrap(w.crews[c].y * sy, height)
+    }
+    // Smells stay where they were too, or everyone would lose their way at every notch.
+    let cells = w.smell_cols * w.smell_rows
+    for y in 0..next.smell_rows {
+        for x in 0..next.smell_cols {
+            let from = y * w.smell_rows / next.smell_rows * w.smell_cols + x * w.smell_cols / next.smell_cols
+            let to = y * next.smell_cols + x
+            for k in 0..KINDS { next.smell[k * next.smell_cols * next.smell_rows + to] = w.smell[k * cells + from] }
+        }
+    }
+    w.w = width; w.h = height
+    w.cols = next.cols; w.rows = next.rows
+    w.smell_cols = next.smell_cols; w.smell_rows = next.smell_rows
+    std.mem.swap(mut w.smell, mut next.smell)
+    std.mem.swap(mut w.spare_smell, mut next.spare_smell)
+    std.mem.swap(mut w.shut, mut next.shut)
+    // Keep the plan and all its samples intact during zoom. Only a change of aspect
+    // ratio needs a new grid, with the same vertical resolution and square cells.
+    let cols = std.num.max((width / height * w.ground.rows.to_f32() + 0.5).to_u64(), 8)
+    // At a half-cell boundary a uniform zoom can round either way.
+    if (sx - sy).abs() > 0.00001 && cols != w.ground.cols {
+        w.ground.stretch(cols, w.ground.rows)
+        w.rise(1.0)
+    } else {
+        w.wall_up()
+    }
+}
+
+/// Where the smells draw a creature of species `a`: the slope of each smell relative to its
+/// strength, as real noses do, so that a faint trail counts as much as a strong one.
+fn sniff(w: World, x: f32, y: f32, a: u64, hunger: f32) -> (f32, f32) {
+    let cells = w.smell_cols * w.smell_rows
+    let cx = std.num.min((x * w.smell_cols.to_f32() / w.w).to_u64(), w.smell_cols - 1)
+    let cy = std.num.min((y * w.smell_rows.to_f32() / w.h).to_u64(), w.smell_rows - 1)
+    let right = (cx + 1) % w.smell_cols
+    let left = (cx + w.smell_cols - 1) % w.smell_cols
+    let up = (cy + 1) % w.smell_rows * w.smell_cols
+    let down = (cy + w.smell_rows - 1) % w.smell_rows * w.smell_cols
+    let row = cy * w.smell_cols
+    let gx: f32 = 0.0
+    let gy: f32 = 0.0
+    for k in 0..KINDS {
+        let taste = w.tastes[a * KINDS + k]
+        if taste != 0.0 && w.count[k] > 0 {
+            // Where there are extra food sources, predators switch towards
+            // common prey. A faint trail still works and contact bites stay real.
+            if w.species_mask > first_species(JELLY) && taste > 0.0 && !loose(a) && !loose(k) && a != k {
+                let common = std.num.min(1.0, w.count[k].to_f32() / (0.055 * w.x.len().to_f32()))
+                taste *= 0.18 + 0.82 * common * common
+            }
+            let p = k * cells
+            // A wall smells of what is on this side of it.
+            let here = w.smell[p + row + cx]
+            let e = w.smell[p + row + right] + w.shut[row + right] * here
+            let o = w.smell[p + row + left] + w.shut[row + left] * here
+            let n = w.smell[p + up + cx] + w.shut[up + cx] * here
+            let s = w.smell[p + down + cx] + w.shut[down + cx] * here
+            let sum = e + o + n + s
+            // A smell too faint to matter fades out instead of steering by noise.
+            let pull = taste * (if taste > 0.0 { hunger } else { 1.0 }) * 6.0 / (sum + 0.01) * std.num.min(sum * 8.0, 1.0)
+            gx += (e - o) * pull
+            gy += (n - s) * pull
+        }
+    }
+    (gx, gy)
+}
+
+/// Every creature decides where to go and how fast.
+fn decide(mut w: World, dt: f32, hand: Hand) {
+    let rooms: f32 = 0.0
+    for k in FLOWER..REMAINS { if selected(w.species_mask, k) { rooms += w.nature[k].room } }
+    if rooms == 0.0 { return }
+    let gx = w.ground.cols.to_f32() / w.w
+    let gy = w.ground.rows.to_f32() / w.h
+    for c in 1..w.crews.len() {
+        if w.crews[c].size > 0 {
+            let me = w.crews[c]
+            let body = w.nature[me.kind]
+            w.crews[c].drift_x = 0.0; w.crews[c].drift_y = 0.0
+            let full = me.size.to_f32() / body.split.to_f32()
+            let hunger = std.num.clamp(1.3 - full, 0.25, 1.0)
+            let nose = sniff(w, me.x, me.y, me.kind, hunger)
+            // With nothing to smell, it wanders along a slow curve of its own.
+            let s = w.time * 0.02 + me.phase
+            let tx = nose.0 + (me.hx - me.hy * (s * 1.3).sin() * 0.6) * 0.5
+            let ty = nose.1 + (me.hy + me.hx * (s * 1.3).sin() * 0.6) * 0.5
+            let effort = std.num.min((nose.0 * nose.0 + nose.1 * nose.1).sqrt(), 1.0)
+            let nerve = if hand.tool == GATHER { 1.0 } else { body.nerve }
+            if hand.force > 0.0 && hand.tool != NUDGE && nerve != 0.0 {
+                let dx = gap(hand.x, me.x, w.w)
+                let dy = gap(hand.y, me.y, w.h)
+                let d = std.num.max((dx * dx + dy * dy).sqrt(), 1.0)
+                if d < 26.0 {
+                    let k = nerve * (1.0 - d / 26.0) * 3.0 * hand.force
+                    tx += dx / d * k
+                    ty += dy / d * k
+                    effort = std.num.max(effort, std.num.min(k.abs(), 1.0))
+                }
+            }
+            if w.ground.any {
+                // It feels walls a few units ahead, and turns away before it hits them.
+                let wall = w.ground.feel((me.x + me.hx * 4.0) * gx, (me.y + me.hy * 4.0) * gy)
+                tx -= wall.1 * 7.0
+                ty -= wall.2 * 7.0
+            }
+            let long = std.num.max((tx * tx + ty * ty).sqrt(), 0.001)
+            // The stronger the reason, the quicker it turns.
+            let agile = 0.06 + 0.22 * effort
+            let hx = me.hx + (tx / long - me.hx) * agile * dt
+            let hy = me.hy + (ty / long - me.hy) * agile * dt
+            let unit = std.num.max((hx * hx + hy * hy).sqrt(), 0.001)
+            w.crews[c].hx = hx / unit
+            w.crews[c].hy = hy / unit
+            w.crews[c].hunger = hunger
+            w.crews[c].spacing = growth_spacing(me.kind, me.size, body.split)
+            w.crews[c].speed += (body.idle + (body.swim - body.idle) * effort - me.speed) * 0.2 * dt
+            w.crews[c].phase += (0.05 + w.crews[c].speed) * dt * 0.9
+            // All that follows it turns 1.3, 3 or 7 times as fast: ten turns less change nothing, and an f32 can't count for ever.
+            if w.crews[c].phase > 10.0 * TAU { w.crews[c].phase -= 10.0 * TAU }
+            if me.kind == JELLY {
+                // Radius grows with the square root of mass. Its change follows
+                // the sine velocity in live, reaching full size as expansion ends.
+                let radius = (2.5 + 0.30 * me.size.to_f32()).sqrt()
+                w.crews[c].free_radius = radius * (1.0 - body.pulse * (w.crews[c].phase * 7.0).cos())
+            } else if me.kind == HUNTER {
+                // Leave room for the swimming wave along the long axis.
+                w.crews[c].free_radius = 1.35 * me.size.to_f32().sqrt()
+            } else if me.kind == MIMIC || me.kind == PARASITE {
+                // A thin swimmer rounding a rock must pull its trailing end back
+                // before the bend splits both halves below their viable size.
+                w.crews[c].free_radius = 1.05 * me.size.to_f32().sqrt()
+            } else if me.kind == GRAZER || me.kind == GIANT {
+                w.crews[c].free_radius = 0.90 * me.size.to_f32().sqrt()
+            }
+            // A species that fills the world wears out faster than it eats.
+            let crowd = w.count[me.kind].to_f32() / (std.num.max(body.room / rooms, 0.02) * 0.85 * w.x.len().to_f32())
+            // With extra competitors, scattered populations save energy. Even a
+            // lone survivor still has to eat. Leave the eight-species rules intact.
+            let load = 0.6 + crowd * crowd
+            if w.species_mask > first_species(JELLY) {
+                let neighbours = std.num.min(1.0, w.count[me.kind].to_f32() / (1.75 * body.split.to_f32()))
+                load *= 0.12 + 0.88 * neighbours * neighbours
+            }
+            w.crews[c].debt += body.burn * me.size.to_f32() * load * dt
+        }
+    }
+}
+
+fn fill(mut w: World) {
+    let n = w.x.len()
+    w.tables.x.clear(); w.tables.y.clear(); w.tables.crew.clear(); w.tables.jaw.clear()
+    for i in 0..n { w.tables.x.push(w.x[i]); w.tables.y.push(w.y[i]); w.tables.crew.push(w.crew[i].to_f32()) }
+    for _ in 0..LANES { w.tables.x.push(1.0e6); w.tables.y.push(1.0e6); w.tables.crew.push(-9.0) }
+    for _ in 0..KINDS * (n + LANES) { w.tables.jaw.push(0.0) }
+    for a in 0..KINDS {
+        if w.count[a] == 0 { continue }
+        for b in 0..KINDS {
+            if !eats(b, a) || w.count[b] == 0 { continue }
+            // Hunters compete for scarce prey. Allow one full body before
+            // counting competitors, so a lone hunter in a small pond can feed.
+            let rivals = if b == HUNTER { w.count[b].to_f32() - w.nature[b].split.to_f32() } else { 0.0 }
+            let part = w.count[a].to_f32() / std.num.max(SCARCE * n.to_f32(), rivals)
+            let luck = if loose(a) { 1.0 } else { part * part / (1.0 + part * part) }
+            for i in 0..n {
+                if w.kind[i].to_u64() == b && w.turn[i] >= 1.0 { w.tables.jaw[a * (n + LANES) + i] = w.crews[w.crew[i].to_u64()].hunger * luck * w.nature[b].bite }
+            }
+        }
+    }
+}
+
+/// What one particle feels: crowding and its slope, pushes, and mouths.
+@derive(Copy)
+struct Feeling { u: simd<f32, 8>, gx: simd<f32, 8>, gy: simd<f32, 8>, px: simd<f32, 8>, py: simd<f32, 8>, threat: simd<f32, 8> }
+
+/// Adds the particles `from..to` to `f`, for a particle at (me_x, me_y) hurt by the jaws at `block`.
+///
+/// It works on 8 particles at a time. `mask` switches off the ones past `to`, and every term is
+/// exactly 0 beyond `REACH`, so nothing in the loop needs a branch.
+@inline
+fn feel(mut f: Feeling, t: Tables, body: Body, crew: f32, block: u64, from: u64, to: u64, me_x: f32, me_y: f32) {
+    let zero = std.simd.f32x8.splat(0.0)
+    let one = std.simd.f32x8.splat(1.0)
+    let quarter = std.simd.f32x8.splat(0.25)
+    let tiny = std.simd.f32x8.splat(0.000001)
+    let minus_two = std.simd.f32x8.splat(-2.0)
+    let bite = std.simd.f32x8.splat(1.0 / BITE)
+    let ring = std.simd.f32x8.splat(body.ring)
+    let thin = std.simd.f32x8.splat(1.0 / body.width)
+    let weight = std.simd.f32x8.splat(body.weight)
+    let touch = std.simd.f32x8.splat(body.touch)
+    let apart = std.simd.f32x8.splat(if crew == 0.0 { SINK } else { APART })
+    let mine = std.simd.f32x8.splat(crew)
+    let mx = std.simd.f32x8.splat(me_x)
+    let my = std.simd.f32x8.splat(me_y)
+    let j = from
+    while j < to {
+        let mask = std.simd.f32x8.load_slice(KEEP, LANES - std.num.min(to - j, LANES))
+        // Creatures have whole numbers: this is 1 for its own creature and 0 for any other.
+        let theirs = std.simd.f32x8.load_slice(t.crew, j)
+        let other = theirs - mine
+        let own = (one - other * other).max(zero) * mask
+        let grain = (one - theirs * theirs).max(zero)
+        let dx = mx - std.simd.f32x8.load_slice(t.x, j)
+        let dy = my - std.simd.f32x8.load_slice(t.y, j)
+        let d = (dx * dx + dy * dy).max(tiny).sqrt()
+        let over = one / d
+        let s = (d - ring) * thin
+        let q = (one - s * s * quarter).max(zero)      // (1 - s²/4)⁴ hugs exp(-s²) and ends at s = 2
+        let q3 = q * q * q * own * weight
+        let slope = minus_two * s * q3 * thin * over
+        let push = (touch * own + apart * (one - own) * (one - grain) - d).max(zero) * mask * over
+        f.u = f.u + q3 * q
+        f.gx = f.gx + slope * dx
+        f.gy = f.gy + slope * dy
+        f.px = f.px + push * dx
+        f.py = f.py + push * dy
+        f.threat = f.threat + (one - d * bite).max(zero) * std.simd.f32x8.load_slice(t.jaw, block + j) * mask
+        j += LANES
+    }
+}
+
+/// Three outward pushes, with soft valleys between them. The third harmonic
+/// fades at the centre, where the normal particle kernel keeps a solid core.
+@inline
+fn cleaner_pads(x: f32, y: f32, me: Crew, turn: (f32, f32)) -> f32 {
+    let (a, b) = me.pad_phase
+    let hx = a * turn.0 - b * turn.1
+    let hy = a * turn.1 + b * turn.0
+    let r = (x*x + y*y + 0.6).sqrt()
+    let lobes = (hx*x*(x*x - 3.0*y*y) + hy*y*(3.0*x*x - y*y)) / (r*r*r)
+    let reach = me.size.to_f32().sqrt() * 0.55
+    (0.88 * lobes - 0.4 * std.num.clamp(r - reach, 0.0, 3.0)) / r
+}
+
+/// Remember both owners at contact. Either one may also be eating or
+/// losing matter elsewhere during the same step.
+@derive(Copy)
+struct Capture { particle: u64, prey: u64, eater: u64 }
+
+/// Works out what every particle feels, and from it its velocity and wounds.
+fn live(mut w: World, dt: f32, hand: Hand) -> Vec<Capture> {
+    let nudge = if hand.tool == NUDGE && hand.force > 0.0 { (hand.vx * hand.vx + hand.vy * hand.vy).sqrt() } else { 0.0 }
+    let captures: Vec<Capture> = []
+    let block = w.x.len() + LANES
+    let kx = TAU / w.w
+    let ky = TAU / w.h
+    let gx = w.ground.cols.to_f32() / w.w
+    let gy = w.ground.rows.to_f32() / w.h
+    // Three rounded pads turn with the cleaner's coat (see surface_at).
+    let angle = 3.0 * w.time * w.nature[CLEANER].spin
+    let pads = (angle.cos(), angle.sin())
+    let none = std.simd.f32x8.splat(0.0)
+    for cy in 0..w.rows {
+        for cx in 0..w.cols {
+            let cell = cy * w.cols + cx
+            for i in w.start[cell]..w.start[cell + 1] {
+                let me_x = w.x[i]
+                let me_y = w.y[i]
+                let a = w.kind[i].to_u64()
+                let body = w.nature[a]
+                // Contact forces expand the skin and collisions together.
+                body.touch += w.crews[w.crew[i].to_u64()].spacing
+                let crew = w.crew[i].to_f32()
+                let f = Feeling { u: none, gx: none, gy: none, px: none, py: none, threat: none }
+                for ny in 0..3 {
+                    let y = me_y + (if cy + ny == 0 { w.h } else if cy + ny == w.rows + 1 { -w.h } else { 0.0 })
+                    let r = (cy + w.rows + ny - 1) % w.rows * w.cols
+                    if cx > 0 && cx + 1 < w.cols {
+                        // Three cells side by side are one run in memory.
+                        feel(mut f, w.tables, body, crew, a * block, w.start[r + cx - 1], w.start[r + cx + 2], me_x, y)
+                    } else {
+                        for nx in 0..3 {
+                            let x = me_x + (if cx + nx == 0 { w.w } else if cx + nx == w.cols + 1 { -w.w } else { 0.0 })
+                            let o = r + (cx + w.cols + nx - 1) % w.cols
+                            feel(mut f, w.tables, body, crew, a * block, w.start[o], w.start[o + 1], x, y)
+                        }
+                    }
+                }
+                let off = (f.u.reduce_add() - body.comfort) / body.tolerance
+                let climb = -2.0 * off / body.tolerance * (-off * off).exp()
+                let nudged = false
+                let limit = TOP_SPEED
+                let vx = climb * f.gx.reduce_add() + f.px.reduce_add()
+                let vy = climb * f.gy.reduce_add() + f.py.reduce_add()
+
+                if loose(a) {
+                    let s = w.time * 0.012
+                    vx += 0.06 * (ky * me_y * 2.0 + s).sin() + 0.04 * (ky * me_y * 3.0 - s * 1.7).cos()
+                    vy += 0.06 * (kx * me_x * 2.0 - s).cos() + 0.04 * (kx * me_x * 3.0 + s * 1.3).sin()
+                    if a == PLANKTON {
+                        let nose = sniff(w, me_x, me_y, a, 1.0)
+                        vx += nose.0 * 0.10
+                        vy += nose.1 * 0.10
+                    }
+                } else {
+                    let me = w.crews[w.crew[i].to_u64()]
+                    let dx = gap(me_x, me.x, w.w)
+                    let dy = gap(me_y, me.y, w.h)
+                    let along = dx * me.hx + dy * me.hy
+                    let side = dy * me.hx - dx * me.hy
+                    // Drawn out along the heading, on a wave that runs from head to tail.
+                    let bend = (along * 0.42 + me.phase * 3.0).sin() * body.wave
+                    let press = std.num.clamp((bend - side) * body.stretch, -0.5, 0.5)
+                    let pull = std.num.clamp(along * body.stretch * 0.40, -0.6, 0.6) + me.speed
+                    let beat = (me.phase * 7.0).sin() * body.pulse
+                    vx += pull * me.hx - press * me.hy - dy * body.spin + dx * beat
+                    vy += pull * me.hy + press * me.hx + dx * body.spin + dy * beat
+                    vx += me.drift_x
+                    vy += me.drift_y
+                    if me.free_radius > 0.0 {
+                        // Only the stretched fringe pulls back. Bound the speed
+                        // and leave nudges and wall contacts to the usual solver.
+                        let r = (dx*dx + dy*dy).sqrt()
+                        if r > me.free_radius {
+                            let spring = if a == JELLY { 0.90 } else { 0.50 }
+                            let tension = std.num.min((r - me.free_radius) * spring, 1.6) / r
+                            vx -= dx * tension
+                            vy -= dy * tension
+                        }
+                    }
+                    if w.turn[i] < 1.0 && !loose(w.was[i].to_u64()) {
+                        // Draw the meal into the moving body as it changes colour.
+                        let swallow = (1.0 - w.turn[i]) * 0.46
+                        vx -= dx * swallow
+                        vy -= dy * swallow
+                    }
+                    if a == CLEANER {
+                        let push = cleaner_pads(dx, dy, me, pads)
+                        vx += dx * push
+                        vy += dy * push
+                    }
+                    // Give the whole body the same push, before resolving contact with walls.
+                    if nudge > 0.0 {
+                        let sx = gap(me.x, hand.x, w.w)
+                        let sy = gap(me.y, hand.y, w.h)
+                        let reach = 3.0 + 1.4 * std.num.max(0.0, me.spread).sqrt()
+                        let strength = std.num.clamp(1.5 * (1.0 - (sx * sx + sy * sy) / (reach * reach)), 0.0, 1.0) * hand.force
+                        // Allow the common translation on top of the animal's own speed.
+                        nudged = strength > 0.0
+                        limit += nudge * strength
+                        vx += hand.vx * strength
+                        vy += hand.vy * strength
+                    }
+                }
+
+                if w.swell > 0.0 {
+                    vx += w.swell * (0.16 * (ky * me_y + w.time * 0.21).sin() + 0.07 * (ky * me_y * 3.0 - w.time * 0.13).sin())
+                    vy += w.swell * 0.07 * (kx * me_x * 2.0 + w.time * 0.17).sin()
+                }
+                if hand.force > 0.0 && hand.tool != NUDGE {
+                    let dx = gap(me_x, hand.x, w.w)
+                    let dy = gap(me_y, hand.y, w.h)
+                    let d = std.num.max((dx * dx + dy * dy).sqrt(), 0.01)
+                    if hand.tool == GATHER {
+                        if d < 24.0 && d > 3.0 {
+                            let k = (1.0 - d / 24.0) * hand.force * 0.6
+                            vx -= dx / d * k
+                            vy -= dy / d * k
+                        }
+                    } else if d < 8.0 {
+                        // Touching: whatever it is, it's pushed aside and carried along.
+                        let k = (1.0 - d * d / 64.0) * hand.force
+                        vx += dx / d * k * 0.9 + hand.vx * k * 0.12
+                        vy += dy / d * k * 0.9 + hand.vy * k * 0.12
+                    }
+                }
+                if w.ground.any {
+                    let wall = w.ground.feel(me_x * gx, me_y * gy)
+                    if wall.0 > 0.0 {
+                        // Nothing goes further in, and whatever is in gets out.
+                        let steep = std.num.max((wall.1 * wall.1 + wall.2 * wall.2).sqrt(), 0.0001)
+                        let nx = wall.1 / steep
+                        let ny = wall.2 / steep
+                        let into = std.num.max(vx * nx + vy * ny, 0.0) * std.num.min(wall.0 * 7.0, 1.0) + wall.0 * 2.4
+                        vx -= nx * into
+                        vy -= ny * into
+                    }
+                }
+                let speed = (vx * vx + vy * vy).sqrt()
+                let brake = if speed > limit { limit / speed } else { 1.0 }
+                // A fast stroke can span a thin wall. Keep the usual step
+                // bound near contact so the wall force can take over.
+                if w.ground.any && limit > TOP_SPEED && speed * brake * dt > TOP_SPEED * DT
+                    && !open_path(w, i, vx * brake * dt, vy * brake * dt) {
+                    brake = TOP_SPEED * DT / (speed * dt)
+                }
+                w.vx[i] = vx * brake
+                w.vy[i] = vy * brake
+                if nudged {
+                    let c = w.crew[i].to_u64()
+                    let share = dt / w.crews[c].size.to_f32()
+                    w.crews[c].carry_x += w.vx[i] * share
+                    w.crews[c].carry_y += w.vy[i] * share
+                }
+                // In open water the vector sum suffices until a bite would finish the meal.
+                let threat = f.threat.reduce_add()
+                let base = w.wound[i] - 0.015 * dt
+                let mouth: u64 = 0
+                if threat > 0.0 && (w.ground.any || base + threat * 0.16 * dt >= 1.0) {
+                    let hit = bites(w, i, cx, cy, a * block)
+                    threat = hit.0
+                    mouth = hit.1
+                }
+                w.wound[i] = std.num.clamp(base + threat * 0.16 * dt, 0.0, 1.0)
+                if mouth != 0 && w.wound[i] >= 1.0 && w.turn[i] + dt / TURN >= 1.0 {
+                    captures.push(Capture { particle: i, prey: w.crew[i].to_u64(), eater: mouth })
+                }
+            }
+        }
+    }
+    captures
+}
+
+/// Hands particle `i` to another creature.
+fn give(mut w: World, i: u64, crew: u64) {
+    let from = w.crew[i].to_u64()
+    if from != 0 && w.crews[from].kind != w.crews[crew].kind {
+        let t = w.turn[i]
+        w.previous[i] = surface_at(w, i, w.seen(i), t * t * (3.0 - 2.0 * t))
+    }
+    w.crews[from].size -= 1
+    w.crews[crew].size += 1
+    w.crew[i] = crew.to_u32()
+    if crew > 0 { become(mut w, i, w.crews[crew].kind) }
+}
+
+/// Lets particle `i` go, as remains.
+fn drop(mut w: World, i: u64) {
+    give(mut w, i, 0)
+    become(mut w, i, REMAINS)
+}
+
+fn become(mut w: World, i: u64, kind: u64) {
+    w.wound[i] = 0.0
+    if w.kind[i].to_u64() != kind {
+        let old = w.kind[i].to_u64()
+        lose_particle(mut w, old)
+        w.count[kind] += 1
+        // An interrupted transition starts from the dominant visible material.
+        // A grain just swallowed must not flash as a whole body on its way out.
+        if w.turn[i] >= 0.5 { w.was[i] = w.kind[i] }
+        w.kind[i] = kind.to_u8()
+        w.turn[i] = 0.0
+    }
+}
+
+/// Sample a short path in terrain cells, including across the world's seam.
+fn open_path(w: World, i: u64, dx: f32, dy: f32) -> bool {
+    clear_line(w, w.x[i], w.y[i], dx, dy)
+}
+
+fn clear_line(w: World, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+    if !w.ground.any { return true }
+    let sx = w.ground.cols.to_f32() / w.w
+    let sy = w.ground.rows.to_f32() / w.h
+    let steps = (2.0 * std.num.max((dx * sx).abs(), (dy * sy).abs())).ceil().to_u64()
+    for k in 1..steps {
+        let t = k.to_f32() / steps.to_f32()
+        if w.ground.at((x + dx * t) * sx, (y + dy * t) * sy) > 0.3 { return false }
+    }
+    true
+}
+
+/// Resolve an actual contact in the same neighbourhood and at the same instant
+/// as the force calculation. Only unobstructed mouths contribute to the wound.
+fn bites(w: World, i: u64, cx: u64, cy: u64, block: u64) -> (f32, u64) {
+    let best = BITE * BITE
+    let crew: u64 = 0
+    let strength: f32 = 0.0
+    for ny in 0..3 {
+        let row = (cy + w.rows + ny - 1) % w.rows * w.cols
+        for nx in 0..3 {
+            let cell = row + (cx + w.cols + nx - 1) % w.cols
+            for j in w.start[cell]..w.start[cell + 1] {
+                let jaw = w.tables.jaw[block + j]
+                if jaw == 0.0 { continue }
+                let dx = gap(w.x[j], w.x[i], w.w)
+                let dy = gap(w.y[j], w.y[i], w.h)
+                let d2 = dx * dx + dy * dy
+                if d2 >= BITE * BITE || !open_path(w, i, dx, dy) { continue }
+                strength += jaw * (1.0 - d2.sqrt() / BITE)
+                if d2 < best { best = d2; crew = w.crew[j].to_u64() }
+            }
+        }
+    }
+    (strength, crew)
+}
+
+fn viable(w: World, crew: u64) -> bool {
+    let me = w.crews[crew]
+    me.size * 5 >= w.nature[me.kind].split
+}
+
+/// One shared allowance per dying creature, even if several mouths bite.
+/// Each piece goes to the closest unobstructed bite on this prey.
+fn finish_meal(mut w: World, prey: u64, captures: [Capture]) {
+    let left = w.crews[prey].size
+    let near: Vec<(f32, u64, u64)> = []
+    for i in 0..w.x.len() {
+        if w.crew[i].to_u64() != prey { continue }
+        let closest = BITE * BITE
+        let eater: u64 = 0
+        if w.turn[i] >= 1.0 {
+            for hit in captures {
+                if hit.prey != prey || !viable(w, hit.eater) { continue }
+                let dx = gap(w.x[hit.particle], w.x[i], w.w)
+                let dy = gap(w.y[hit.particle], w.y[i], w.h)
+                let d = dx*dx + dy*dy
+                if d < closest && open_path(w, i, dx, dy) {
+                    closest = d
+                    eater = hit.eater
+                }
+            }
+        }
+        if eater != 0 {
+            near.push((closest, i, eater))
+        } else {
+            drop(mut w, i)
+        }
+    }
+    let take = std.num.min(left / 2, near.len())
+    for j in 0..take {
+        let best = j
+        for k in j + 1..near.len() { if near[k].0 < near[best].0 { best = k } }
+        give(mut w, near[best].1, near[best].2)
+        near[best] = near[j]
+    }
+    for j in take..near.len() { drop(mut w, near[j].1) }
+}
+
+/// Settle all direct bites first, including loose grains. Only surviving
+/// eaters can take extra tissue. Finishing a prey empties its slot exactly once.
+fn feed_captures(mut w: World, captures: [Capture]) {
+    for hit in captures { give(mut w, hit.particle, hit.eater) }
+    for hit in captures {
+        if hit.prey != 0 && w.crews[hit.prey].size > 0 && !viable(w, hit.prey) {
+            finish_meal(mut w, hit.prey, captures)
+        }
+    }
+}
+
+/// Cuts a creature in two across its longest axis.
+fn halve(mut w: World, c: u64) {
+    let me = w.crews[c]
+    // Longest axis of the cloud of particles, from its covariance.
+    let half = (me.sxx - me.syy) * 0.5
+    let root = (half * half + me.sxy * me.sxy).sqrt()
+    let ax = if half >= 0.0 { half + root } else { me.sxy }
+    let ay = if half >= 0.0 { me.sxy } else { root - half }
+    let twin = w.found(me.kind, me.x, me.y)
+    // Keep the old surface continuous across both halves of the cut.
+    w.crews[twin].signal = me.signal
+    w.crews[twin].clock = me.clock
+    w.crews[twin].pose = pose_of(me)
+    w.crews[c].pose = w.crews[twin].pose
+    for i in 0..w.x.len() {
+        if w.crew[i].to_u64() == c && gap(w.x[i], me.x, w.w) * ax + gap(w.y[i], me.y, w.h) * ay > 0.0 { give(mut w, i, twin) }
+    }
+    let long = std.num.max((ax * ax + ay * ay).sqrt(), 0.0001)
+    w.crews[twin].hx = ax / long; w.crews[twin].hy = ay / long
+    w.crews[twin].speed = me.speed
+    w.crews[c].hx = -ax / long; w.crews[c].hy = -ay / long
+}
+
+/// Moves the world forward by `dt`.
+pub fn World.step(mut w: World, dt: f32, hand: Hand) {
+    sort(mut w)
+    gather(mut w)
+    waft(mut w)
+    decide(mut w, dt, hand)
+    if w.species_mask > first_species(JELLY) { behaviours(mut w, dt) }
+    fill(mut w)
+    let captures = live(mut w, dt, hand)
+    w.time += dt
+    // From 4 million on, an f32 has no room for so small a step: the scenery would stop after a week.
+    if w.time > 1000000.0 { w.time -= 1000000.0 }
+    follow_surfaces(mut w, dt)
+    for i in 0..w.x.len() {
+        w.x[i] = wrap(w.x[i] + w.vx[i] * dt, w.w)
+        w.y[i] = wrap(w.y[i] + w.vy[i] * dt, w.h)
+        // Smooth local deformation, never the translation already carried by the pattern.
+        let c = w.crew[i].to_u64()
+        w.lag_x[i] = (w.lag_x[i] - (w.vx[i] * dt - w.crews[c].carry_x)) * (1.0 - CATCH)
+        w.lag_y[i] = (w.lag_y[i] - (w.vy[i] * dt - w.crews[c].carry_y)) * (1.0 - CATCH)
+        w.turn[i] = std.num.min(w.turn[i] + dt / TURN, 1.0)
+        if w.turn[i] >= 1.0 && w.wound[i] < 1.0 && w.kind[i].to_u64() == REMAINS && w.dice.between(0.0, 1.0) < dt / SPROUT {
+            become(mut w, i, PLANKTON)
+        }
+    }
+    feed_captures(mut w, captures)
+    for c in 1..w.crews.len() {
+        let me = w.crews[c]
+        if me.size > 0 {
+            let body = w.nature[me.kind]
+            let torn = me.spread > body.tear * body.tear * me.size.to_f32() && me.size > 3
+            if !viable(w, c) {
+                for i in 0..w.x.len() { if w.crew[i].to_u64() == c { drop(mut w, i) } }
+            } else if me.size >= body.split || torn {
+                halve(mut w, c)
+            } else if me.debt >= 1.0 && me.tail < w.x.len() && w.crew[me.tail].to_u64() == c {
+                w.crews[c].debt -= 1.0
+                drop(mut w, me.tail)
+            }
+        }
+    }
+    // Only a change to the requested population can add or remove particles.
+    // At fixed settings all births are divisions. Grains alone cannot restart a lineage.
+    if w.x.len() != w.target { w.adjust_population() }
+}
+
+/// Where to draw particle `i`: halfway between its last two smoothed positions, which cancels any
+/// back and forth from one step to the next.
+pub fn World.seen(w: World, i: u64) -> (f32, f32) {
+    let k = (2.0 - CATCH) / (2.0 * (1.0 - CATCH))
+    (w.x[i] + w.lag_x[i] * k, w.y[i] + w.lag_y[i] * k)
+}
+
+/// Creatures alive in a species.
+pub fn World.herd(w: World, kind: u64) -> u64 {
+    let n: u64 = 0
+    for c in 1..w.crews.len() { if w.crews[c].size > 0 && w.crews[c].kind == kind { n += 1 } }
+    n
+}

@@ -1,0 +1,8 @@
+post_install() {
+  echo 'Run "vivarium" as your own user to bring the wallpaper to life.'
+}
+
+# Give everyone their previous wallpaper back.
+pre_remove() {
+  /usr/lib/vivarium/in-sessions /usr/bin/vivarium remove
+}

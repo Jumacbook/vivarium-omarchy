@@ -1,0 +1,140 @@
+/// Species-specific responses. Distances use wrapped world coordinates and durations
+/// use the same dt as swimming and metabolism. No extra particles or random draws.
+namespace vivarium
+
+fn hide_from_hunter(mut w: World, c: u64, dt: f32) {
+    let me = w.crews[c]
+    let left = std.num.max(0.0, me.clock - dt)
+    if left == 0.0 && w.count[HUNTER] > 0 {
+        for h in 1..w.crews.len() {
+            if w.crews[h].kind != HUNTER || w.crews[h].size == 0 { continue }
+            let dx = gap(w.crews[h].x, me.x, w.w)
+            let dy = gap(w.crews[h].y, me.y, w.h)
+            if dx*dx + dy*dy < 225.0 && clear_line(w, me.x, me.y, dx, dy) {
+                left = 36.0
+                break
+            }
+        }
+    }
+    // Two seconds under cover at 1x, then four exposed. Only scent and colour
+    // change: a predator already touching the mantle still bites normally.
+    let veil = std.num.clamp(std.num.min(36.0 - left, left - 24.0) / 1.5, 0.0, 1.0)
+    w.crews[c].clock = left
+    w.crews[c].signal = -veil
+    w.crews[c].debt += w.nature[MIMIC].burn * me.size.to_f32() * veil * dt * 0.55
+}
+
+/// Coupled oscillators. Each neighbour pulls the flash a little towards its phase.
+fn flash(mut w: World, c: u64, dt: f32) {
+    let me = w.crews[c]
+    let adjust: f32 = 0.0
+    let weight: f32 = 0.0
+    for j in 1..w.crews.len() {
+        if j == c || w.crews[j].kind != FIREFLY || w.crews[j].size == 0 { continue }
+        let dx = gap(w.crews[j].x, me.x, w.w)
+        let dy = gap(w.crews[j].y, me.y, w.h)
+        let influence = 1.0 - (dx*dx + dy*dy) / 625.0
+        if influence > 0.0 && clear_line(w, me.x, me.y, dx, dy) {
+            adjust += influence * (w.crews[j].clock - me.clock).sin()
+            weight += influence
+        }
+    }
+    let next = me.clock + dt * (0.50 + 0.25 * adjust / std.num.max(weight, 1.0))
+    let light = 0.5 + 0.5 * next.cos()
+    w.crews[c].clock = if next > TAU { next - TAU } else { next }
+    w.crews[c].signal = 0.1 + 0.9 * light * light * light
+}
+
+/// A free polyp drifts until it detects a nearby ledge. Probe in world units,
+/// using the live wall map so erasing a rock or moving a colony frees it again.
+fn settle_coral(mut w: World, c: u64) {
+    if !w.ground.any { return }
+    let me = w.crews[c]
+    let sx = w.ground.cols.to_f32() / w.w
+    let sy = w.ground.rows.to_f32() / w.h
+    let best: f32 = 17.0
+    let ax: f32 = 0.0
+    let ay: f32 = 0.0
+    for j in 0..12 {
+        let angle = j.to_f32() * TAU / 12.0
+        let dx = angle.cos()
+        let dy = angle.sin()
+        for radius in 1..17 {
+            let r = radius.to_f32()
+            if r >= best { break }
+            if w.ground.at((me.x + dx*r) * sx, (me.y + dy*r) * sy) > 0.22 {
+                best = r; ax = dx; ay = dy
+                break
+            }
+        }
+    }
+    if best < 17.0 {
+        let pull = std.num.clamp((best - 1.8 - me.size.to_f32().sqrt() * 0.48) * 0.08, -0.10, 0.15)
+        w.crews[c].drift_x = ax * pull - me.speed * me.hx
+        w.crews[c].drift_y = ay * pull - me.speed * me.hy
+    }
+}
+
+fn host_kind(k: u64) -> bool { k == GRAZER || k == GIANT || k == JELLY || k == HUNTER }
+
+/// One rider per large host. A short ride gives access to shed matter, never
+/// a direct bite. Drift offsets the current swim, without compounding drag.
+fn ride(mut w: World, c: u64, dt: f32) {
+    let me = w.crews[c]
+    let host = me.partner
+    if host > 0 && (w.crews[host].partner != c || w.crews[host].size < 20 || me.clock <= 0.0) {
+        host = 0
+    }
+    if host == 0 && me.partner == 0 && me.clock <= 0.0 {
+        let best: f32 = 64.0
+        for h in 1..w.crews.len() {
+            if !host_kind(w.crews[h].kind) || w.crews[h].size < 20 || w.crews[h].clock > 0.0 { continue }
+            let dx = gap(w.crews[h].x, me.x, w.w)
+            let dy = gap(w.crews[h].y, me.y, w.h)
+            let d2 = dx*dx + dy*dy
+            if d2 < best && clear_line(w, me.x, me.y, dx, dy) { best = d2; host = h }
+        }
+        if host > 0 {
+            w.crews[c].clock = 15.0
+            w.crews[host].clock = 36.0
+            w.crews[host].partner = c
+        }
+    }
+    if host > 0 {
+        let other = w.crews[host]
+        let dx = gap(other.x, me.x, w.w)
+        let dy = gap(other.y, me.y, w.h)
+        let d = std.num.max(0.01, (dx*dx + dy*dy).sqrt())
+        if d > 11.0 || !clear_line(w, me.x, me.y, dx, dy) {
+            host = 0
+        } else {
+            let pull = std.num.clamp((d - 1.25 - other.size.to_f32().sqrt() * 0.48) * 0.35, -0.4, 0.8) / d
+            let drag = other.speed * 0.20
+            w.crews[host].drift_x = -drag * other.hx
+            w.crews[host].drift_y = -drag * other.hy
+            w.crews[c].drift_x = dx * pull + (other.speed - drag) * other.hx - me.speed * me.hx
+            w.crews[c].drift_y = dy * pull + (other.speed - drag) * other.hy - me.speed * me.hy
+        }
+    }
+    if host == 0 && me.partner > 0 { w.crews[c].clock = 12.0 }
+    w.crews[c].partner = host
+}
+
+fn behaviours(mut w: World, dt: f32) {
+    for c in 1..w.crews.len() {
+        if w.crews[c].size == 0 { continue }
+        let k = w.crews[c].kind
+        if k == MIMIC { hide_from_hunter(mut w, c, dt) }
+        else if k == FIREFLY { flash(mut w, c, dt) }
+        else if k == CORAL { settle_coral(mut w, c) }
+        else if w.crews[c].clock > 0.0 {
+            w.crews[c].clock = std.num.max(0.0, w.crews[c].clock - dt)
+            if host_kind(k) && w.crews[c].clock == 0.0 { w.crews[c].partner = 0 }
+        }
+    }
+    if w.count[PARASITE] > 0 {
+        for c in 1..w.crews.len() {
+            if w.crews[c].kind == PARASITE && w.crews[c].size > 0 { ride(mut w, c, dt) }
+        }
+    }
+}

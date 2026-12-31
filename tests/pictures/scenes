@@ -1,0 +1,5 @@
+night 20 3 species=12
+space 12 5 species=12 scene=1 ground=1 mood=80
+water 12 7 species=12 scene=2 ground=2
+dusk 12 9 species=8 ground=1 tall=50 dim=20
+soft 12 4 species=12 mood=15

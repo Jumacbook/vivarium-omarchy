@@ -1,0 +1,1 @@
+960: plankton 62(0) flowers 169(7) grazers 149(4) hunters 62(2) cleaners 79(2) anemones 95(2) minnows 73(6) giants 142(2) jellyfish 62(2) remains 67(0)

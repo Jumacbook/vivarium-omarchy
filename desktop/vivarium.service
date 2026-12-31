@@ -1,0 +1,20 @@
+[Unit]
+Description=Vivarium, a living wallpaper
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+# Omarchy's Tiny mode saves the battery on purpose.
+ConditionPathExists=!%t/omarchy-tiny
+# On a computer where it can't work, it soon stops trying, and your wallpaper comes back.
+StartLimitIntervalSec=60
+OnFailure=vivarium-login.service
+
+[Service]
+ExecStart="@PREFIX@/lib/vivarium/vivarium"
+# After an upgrade, Omarchy's shell loads the new panel.
+ExecStartPost=-/usr/bin/omarchy-shell -q shell rescanPlugins
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

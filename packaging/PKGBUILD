@@ -1,0 +1,58 @@
+# Maintainer: Jumacbook <33217498+Jumacbook@users.noreply.github.com>
+# Built by build.sh, next to this file: it makes the source archive from the working tree.
+pkgname=vivarium
+pkgver=1.0.0
+pkgrel=1
+_blood=0.0.25
+pkgdesc='A living wallpaper for Omarchy: a small ecosystem of creatures drawn as gel'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Jumacbook/vivarium-omarchy'
+license=('MIT')
+depends=('bash' 'glibc' 'hicolor-icon-theme' 'json-c' 'libglvnd' 'libpng' 'opengl-driver' 'wayland')
+optdepends=('quickshell: the settings panel, in the bar of Omarchy')
+makedepends=('clang' 'imagemagick' 'mesa' 'wayland-protocols')
+options=('!debug')
+install=vivarium.install
+source=("$pkgname-$pkgver.tar.gz")
+source_x86_64=("https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-x86_64.tar.gz")
+source_aarch64=("https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-arm64.tar.gz")
+noextract=("${source_x86_64[0]##*/}" "${source_aarch64[0]##*/}")
+sha256sums=('SKIP')
+sha256sums_x86_64=('0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84')
+sha256sums_aarch64=('68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249')
+
+prepare() {
+  # Blood is in no repository, and its archive has no top folder.
+  mkdir -p blood
+  bsdtar -xf blood-$_blood-linux-*.tar.gz -C blood
+}
+
+_env() {
+  export PATH="$srcdir/blood:$PATH" BLOOD_CACHE_DIR="$srcdir/blood-cache"
+  # By default Blood builds for recent processors only: AVX2 on a PC, ARMv8.2 elsewhere.
+  export BLOOD_CPU=generic
+}
+
+build() {
+  _env
+  cd "$pkgname-$pkgver"
+  ./build.sh
+}
+
+check() {
+  _env
+  cd "$pkgname-$pkgver"
+  blood test --timeout 600   # one test needs more than the usual 30 s on an emulated processor
+  tests/likeness.sh
+  tests/launcher.sh
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  DESTDIR="$pkgdir" ./install.sh /usr
+  install -Dm755 -t "$pkgdir/usr/lib/$pkgname" packaging/in-sessions
+  install -Dm644 -t "$pkgdir/usr/share/libalpm/hooks" packaging/90-vivarium-restart.hook
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE build/protocols-licence.txt
+  # Parts of Blood end up in the program.
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname/blood" "$srcdir"/blood/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt}
+}

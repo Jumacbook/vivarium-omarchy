@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "vivarium.panel",
+  "name": "Vivarium",
+  "version": "@VERSION@",
+  "author": "Vivarium",
+  "description": "Settings of the Vivarium living wallpaper",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "code/Panel.qml" },
+  "barWidget": {
+    "displayName": "Vivarium",
+    "description": "Scenery, creatures and pause of the living wallpaper",
+    "category": "Desktop",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

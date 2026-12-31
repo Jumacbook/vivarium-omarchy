@@ -1,0 +1,262 @@
+/// Walls: a grid as large as the world, 1 where it is solid, with soft edges. It wraps around.
+///
+/// The walls are remembered as a plan (a maze or rocks grown from a seed, then lines drawn by hand),
+/// and painted again from it whenever the grid changes size. So they stay sharp at any size.
+namespace vivarium
+
+/// A line drawn by hand, or dug out. Everything is a share of the world's size.
+@derive(Copy)
+struct Stroke { x0: f32, y0: f32, x1: f32, y1: f32, r: f32, dig: bool }
+
+pub struct Ground {
+    pub cols: u64
+    pub rows: u64
+    kind: u64
+    seed: u32
+    /// Rooms across and up in the maze, and how many rocks. They suit the size the world had when
+    /// they were last worked out.
+    across: u64
+    up: u64
+    rocks: u64
+    strokes: Vec<Stroke>
+    /// What the plan asks for; `solid` gets there little by little when `moving`.
+    goal: Vec<f32>
+    pub solid: Vec<f32>
+    pub moving: bool
+    /// `solid` spread a little: what creatures feel, so that they stop before they touch.
+    pub felt: Vec<f32>
+    spare: Vec<f32>
+    /// Whether there is any wall at all.
+    pub any: bool
+}
+
+pub const OPEN: u64 = 0
+pub const MAZE: u64 = 1
+pub const ROCKS: u64 = 2
+
+pub fn Ground.new(w: f32, h: f32) -> Ground {
+    let cols = std.num.max(w.to_u64(), 8)
+    let rows = std.num.max(h.to_u64(), 8)
+    let n = cols * rows
+    Ground { cols, rows, kind: OPEN, seed: 0, across: 0, up: 0, rocks: 0, strokes: [], goal: Vec.filled<f32>(n, 0.0), moving: false, solid: Vec.filled<f32>(n, 0.0), felt: Vec.filled<f32>(n, 0.0), spare: Vec.filled<f32>(n, 0.0), any: false }
+}
+
+/// `v` as a cell number, for a `v` at most one turn away from the grid.
+@inline
+fn turn_into(v: f32, size: u64) -> u64 { (v + size.to_f32()).to_u64() % size }
+
+/// Adds to a grid (or, with `dig`, removes) a round-ended bar of half-width `r`, all in cells.
+fn bar(mut grid: Vec<f32>, cols: u64, rows: u64, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, dig: bool) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let long = std.num.max(dx * dx + dy * dy, 0.0001)
+    let edge = r + 1.0
+    let left = (std.num.min(x0, x1) - edge).floor()
+    let low = (std.num.min(y0, y1) - edge).floor()
+    let wide = ((x1 - x0).abs() + 2.0 * edge).to_u64() + 2
+    let tall = ((y1 - y0).abs() + 2.0 * edge).to_u64() + 2
+    for j in 0..std.num.min(tall, rows) {
+        for i in 0..std.num.min(wide, cols) {
+            let x = left + i.to_f32()
+            let y = low + j.to_f32()
+            let t = std.num.clamp(((x - x0) * dx + (y - y0) * dy) / long, 0.0, 1.0)
+            let ex = x - x0 - t * dx
+            let ey = y - y0 - t * dy
+            let v = std.num.clamp((r + 0.7 - (ex * ex + ey * ey).sqrt()) / 1.4, 0.0, 1.0)
+            let c = turn_into(y, rows) * cols + turn_into(x, cols)
+            grid[c] = if dig { std.num.min(grid[c], 1.0 - v) } else { std.num.max(grid[c], v) }
+        }
+    }
+}
+
+/// To call after a change: works out what creatures feel.
+pub fn Ground.settle(mut g: Ground) {
+    g.any = false
+    for i in 0..g.solid.len() {
+        g.felt[i] = g.solid[i]
+        if g.solid[i] > 0.1 { g.any = true }
+    }
+    for _ in 0..2 {
+        for i in 0..g.felt.len() { g.spare[i] = g.felt[i] }
+        for y in 0..g.rows {
+            let row = y * g.cols
+            let up = (y + 1) % g.rows * g.cols
+            let down = (y + g.rows - 1) % g.rows * g.cols
+            for x in 0..g.cols {
+                let right = if x + 1 == g.cols { 0 } else { x + 1 }
+                let left = if x == 0 { g.cols - 1 } else { x - 1 }
+                let cross = g.spare[row + right] + g.spare[row + left] + g.spare[up + x] + g.spare[down + x]
+                let corners = g.spare[up + right] + g.spare[up + left] + g.spare[down + right] + g.spare[down + left]
+                g.felt[row + x] = g.spare[row + x] * 0.25 + cross * 0.125 + corners * 0.0625
+            }
+        }
+    }
+}
+
+/// The smooth value of `felt` at a place given in cells.
+@inline
+fn Ground.at(g: Ground, x: f32, y: f32) -> f32 {
+    let fx = x + g.cols.to_f32()
+    let fy = y + g.rows.to_f32()
+    let ix = fx.to_u64()
+    let iy = fy.to_u64()
+    let tx = fx - ix.to_f32()
+    let ty = fy - iy.to_f32()
+    let x0 = ix % g.cols
+    let x1 = (ix + 1) % g.cols
+    let y0 = iy % g.rows * g.cols
+    let y1 = (iy + 1) % g.rows * g.cols
+    (g.felt[y0 + x0] * (1.0 - tx) + g.felt[y0 + x1] * tx) * (1.0 - ty) + (g.felt[y1 + x0] * (1.0 - tx) + g.felt[y1 + x1] * tx) * ty
+}
+
+/// How deep in a wall, and which way is further in.
+@inline
+fn Ground.feel(g: Ground, x: f32, y: f32) -> (f32, f32, f32) {
+    let deep = g.at(x, y)
+    if deep < 0.004 { return (0.0, 0.0, 0.0) }
+    (deep, (g.at(x + 0.6, y) - g.at(x - 0.6, y)) / 1.2, (g.at(x, y + 0.6) - g.at(x, y - 0.6)) / 1.2)
+}
+
+/// Plans a maze or rocks, or nothing, and forgets the lines drawn by hand.
+fn Ground.plan(mut g: Ground, kind: u64, seed: u32) {
+    g.kind = kind
+    g.seed = seed
+    g.strokes.clear()
+    let _ = g.suit()
+    g.paint()
+}
+
+/// Works out how many rooms and rocks suit the size of the grid; whether that changes anything.
+fn Ground.suit(mut g: Ground) -> bool {
+    let was = (g.across, g.up, g.rocks)
+    g.across = std.num.max((g.cols.to_f32() / 15.0 + 0.5).to_u64(), 3)
+    g.up = std.num.max((g.rows.to_f32() / 15.0 + 0.5).to_u64(), 3)
+    g.rocks = std.num.max(g.cols * g.rows / 1100, 5)
+    g.kind == MAZE && (g.across != was.0 || g.up != was.1) || g.kind == ROCKS && g.rocks != was.2
+}
+
+/// Paints the plan on `goal`. The same plan always gives the same walls.
+fn Ground.paint(mut g: Ground) {
+    for i in 0..g.goal.len() { g.goal[i] = 0.0 }
+    let dice = Dice.new(g.seed)
+    if g.kind == MAZE { g.maze(mut dice) }
+    if g.kind == ROCKS { g.boulders(mut dice) }
+    for k in 0..g.strokes.len() { g.trace(g.strokes[k]) }
+}
+
+/// A line too thin for the grid would come out dotted: it's never thinner than 0.8.
+fn Ground.trace(mut g: Ground, s: Stroke) {
+    let w = g.cols.to_f32()
+    let h = g.rows.to_f32()
+    bar(mut g.goal, g.cols, g.rows, s.x0 * w, s.y0 * h, s.x1 * w, s.y1 * h, std.num.max(s.r * h, 0.8), s.dig)
+}
+
+/// Draws a line, or digs one out. It shows at once.
+fn Ground.draw(mut g: Ground, s: Stroke) {
+    // A mouse held still draws nothing new.
+    let n = g.strokes.len()
+    if n > 0 && s.x0 == s.x1 && s.y0 == s.y1 {
+        let last = g.strokes[n - 1]
+        if last.x1 == s.x1 && last.y1 == s.y1 && last.dig == s.dig { return }
+    }
+    g.strokes.push(s)
+    g.trace(s)
+    g.moving = true
+}
+
+/// The same plan on a grid of another size.
+fn Ground.stretch(mut g: Ground, cols: u64, rows: u64) {
+    let n = cols * rows
+    g.cols = cols
+    g.rows = rows
+    g.goal = Vec.filled<f32>(n, 0.0)
+    g.solid = Vec.filled<f32>(n, 0.0)
+    g.felt = Vec.filled<f32>(n, 0.0)
+    g.spare = Vec.filled<f32>(n, 0.0)
+    g.paint()
+}
+
+/// Moves the walls towards the plan, by at most `by`.
+fn Ground.rise(mut g: Ground, by: f32) {
+    g.moving = false
+    for i in 0..g.solid.len() {
+        let gap = g.goal[i] - g.solid[i]
+        if gap.abs() > by { g.moving = true }
+        g.solid[i] += std.num.clamp(gap, -by, by)
+    }
+}
+
+/// A maze with rooms about 15 wide. It is carved as a tree, then loses a third of its remaining
+/// walls: with several ways round, a chase never ends in a trap.
+fn Ground.maze(mut g: Ground, mut dice: Dice) {
+    let nx = g.across
+    let ny = g.up
+    let seen = Vec.filled<bool>(nx * ny, false)
+    // Walls to the right of and above every room.
+    let right = Vec.filled<bool>(nx * ny, true)
+    let above = Vec.filled<bool>(nx * ny, true)
+    let trail: Vec<u64> = [0]
+    seen[0] = true
+    while trail.len() > 0 {
+        let at = trail[trail.len() - 1]
+        let x = at % nx
+        let y = at / nx
+        let next: [u64; 4] = [y * nx + (x + 1) % nx, y * nx + (x + nx - 1) % nx, (y + 1) % ny * nx + x, (y + ny - 1) % ny * nx + x]
+        let first = dice.between(0.0, 3.999).to_u64()
+        let found = false
+        for k in 0..4 {
+            let way = (first + k) % 4
+            let to = next[way]
+            if !found && !seen[to] {
+                found = true
+                seen[to] = true
+                if way == 0 { right[at] = false } else if way == 1 { right[to] = false } else if way == 2 { above[at] = false } else { above[to] = false }
+                trail.push(to)
+            }
+        }
+        if !found { let _ = trail.pop() ?? 0 }
+    }
+    let sx = g.cols.to_f32() / nx.to_f32()
+    let sy = g.rows.to_f32() / ny.to_f32()
+    for y in 0..ny {
+        for x in 0..nx {
+            let x0 = x.to_f32() * sx
+            let y0 = y.to_f32() * sy
+            if right[y * nx + x] && dice.between(0.0, 1.0) > 0.33 { bar(mut g.goal, g.cols, g.rows, x0 + sx, y0, x0 + sx, y0 + sy, 0.9, false) }
+            if above[y * nx + x] && dice.between(0.0, 1.0) > 0.33 { bar(mut g.goal, g.cols, g.rows, x0, y0 + sy, x0 + sx, y0 + sy, 0.9, false) }
+        }
+    }
+}
+
+/// Rocks far from each other. Every rock takes the same number of dice, so when there's room for one
+/// more, the others stay where they are.
+fn Ground.boulders(mut g: Ground, mut dice: Dice) {
+    let w = g.cols.to_f32()
+    let h = g.rows.to_f32()
+    let xs: Vec<f32> = []
+    let ys: Vec<f32> = []
+    for _ in 0..g.rocks {
+        let best: f32 = -1.0
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        for _ in 0..12 {
+            let tx = dice.between(0.0, w)
+            let ty = dice.between(0.0, h)
+            let near: f32 = 1.0e9
+            for k in 0..xs.len() {
+                let dx = gap(xs[k], tx, w)
+                let dy = gap(ys[k], ty, h)
+                near = std.num.min(near, dx * dx + dy * dy)
+            }
+            if near > best { best = near; x = tx; y = ty }
+        }
+        xs.push(x)
+        ys.push(y)
+        let size = dice.between(1.6, 4.2)
+        for _ in 0..5 {
+            let a = dice.between(0.0, TAU)
+            let far = size * dice.between(0.3, 1.1)
+            bar(mut g.goal, g.cols, g.rows, x, y, x + a.cos() * far, y + a.sin() * far, size * dice.between(0.45, 0.8), false)
+        }
+    }
+}

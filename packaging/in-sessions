@@ -1,0 +1,7 @@
+#!/bin/bash
+# in-sessions COMMAND...  Runs it for every user who is logged in. pacman runs as root, the wallpaper belongs to them.
+if systemd-detect-virt --quiet --chroot || ! systemd-notify --booted; then exit 0; fi
+systemctl list-units 'user@*.service' --state=running --no-legend --plain | while read -r unit _; do
+  user=${unit#user@}
+  systemd-run --user --machine="${user%.service}@.host" --quiet --collect --wait "$@" < /dev/null
+done

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Vivarium
+Comment=A living wallpaper
+Comment[fr]=Un fond d’écran vivant
+Exec="@PREFIX@/bin/vivarium"
+Icon=vivarium
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=wallpaper;background;desktop;fond;écran;bureau;
