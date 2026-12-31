@@ -18,6 +18,9 @@ They smell each other, flee, feed, split in two and die. Your mouse can push the
 - **One wallpaper among the others.** Choose another one and the vivarium goes to sleep; your lock screen shows a picture of it.
 - **Light when it can be.** It stops when a window in full screen hides it, and rests on battery unless you say otherwise.
 
+There is a page with [the wallpaper running in the browser](https://jumacbook.github.io/vivarium/), if you want to see it move first.
+On a Mac, take its twin: [vivarium-macos](https://github.com/Jumacbook/vivarium-macos).
+
 ## Install
 
 You need Omarchy 4.6 or later, on a PC (`x86_64`) or an ARM computer (`aarch64`), with graphics that speak OpenGL ES 3. The

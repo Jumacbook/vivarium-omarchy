@@ -4,6 +4,7 @@ uniform sampler2D fieldA, fieldB, slopes, grains, extras, colorMap, levelMap;
 uniform sampler2D walls;     // 1 where it is solid, one texel per cell, from the bottom left
 layout(location = 0) out vec4 color;
 
+// hash32 of "Hash without Sine" by David Hoskins, under the MIT licence: https://www.shadertoy.com/view/4djSRW
 vec3 hash(vec2 p) {
   vec3 q = fract(p.xyx * vec3(.1031, .1030, .0973));
   q += dot(q, q.yxz + 33.33);

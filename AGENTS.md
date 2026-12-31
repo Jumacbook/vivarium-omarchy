@@ -1,13 +1,13 @@
 # Vivarium for Omarchy
 
 A living wallpaper written in [Blood](https://github.com/anomalyco/blood), with its settings panel in the bar of Omarchy. It is
-the twin of a macOS app that lives in another folder, by default `../blood-vivarium`, and isn't published. **Both stay as close as
-possible**: the same creatures, the same look, the same settings with the same words, order and defaults. If you don't have it,
-propose your change here: it will be carried over there.
+the twin of a macOS app, https://github.com/Jumacbook/vivarium-macos, looked for in `../blood-vivarium` unless you say otherwise.
+**Both stay as close as possible**: the same creatures, the same look, the same settings with the same words, order and defaults.
 
 ## A change goes in both
 
-1. Make it in the macOS version, and test it there as its own AGENTS.md says.
+1. Make it in the macOS version, and test it there as its own AGENTS.md says. Without a Mac, tell what it does in an
+   [issue](https://github.com/Jumacbook/vivarium-omarchy/issues): it will be made there first.
 2. Run `./from-mac.sh`. It copies the simulation, draws the reference pictures again, and shows what has changed in the files that
    can't be shared.
 3. Bring that here by hand:
@@ -59,3 +59,6 @@ vivarium`, then `VIVARIUM_STATS=1 build/vivarium`. It says so every five seconds
 
 Write the new version in `package.blood`, in `packaging/PKGBUILD` and in the command of `README.md`, then push to `main`. GitHub
 Actions builds and tests the packages for both processors, and publishes them as a release when that version has none yet.
+
+The page that presents Vivarium runs the simulation and the shaders of this folder: https://github.com/Jumacbook/vivarium. Its AGENTS.md
+says how it takes a new version, and which command there holds the number.
