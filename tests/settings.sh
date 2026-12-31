@@ -48,7 +48,7 @@ s.sendto(b"change@/devices/AC\0ACTION=change\0SUBSYSTEM=power_supply\0", (0, 1))
 resting='[.paused, .resting]'
 
 start
-is "a first launch: 80 %, 60 %, 55 %, four species" '[.crowd, .tall, .mood, .species, .speed]' '[0.128,133.3,0.55,15,1]'
+is "a first launch: 80 %, 60 %, 55 %, all twelve species" '[.crowd, .tall, .mood, .species, .speed]' '[0.128,133.3,0.55,4095,1]'
 is "it lives when plugged in" "$resting" '[false,false]'
 
 plugged 0; is "it rests on battery" "$resting" '[true,true]'
@@ -90,7 +90,7 @@ expect "the settings are kept in a folder that didn't exist" "$(jq -c '[.mood, .
 build/vivarium 2>> "$T/log"; expect "only one lives at a time" $? 1
 stop; start
 is "they come back at the next launch, but not the drawing tool" '[.mood, .dim, .ground, .tool]' '[0.25,0.5,2,0]'
-say '{"reset": true}'; is "and the original ones on demand" '[.crowd, .tall, .mood, .dim, .ground, .species]' '[0.128,133.3,0.55,0,0,15]'
+say '{"reset": true}'; is "and the original ones on demand" '[.crowd, .tall, .mood, .dim, .ground, .species]' '[0.128,133.3,0.55,0,0,4095]'
 say '{"shade": 0.4, "restOnBattery": false, "tab": 2}'; say '{"reset": true}'
 is "which leave the desktop as it was chosen" '[.shade, .restOnBattery, .tab]' '[0.4,false,2]'
 say '{"mood": 0.35}'; stop; start

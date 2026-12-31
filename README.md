@@ -34,7 +34,7 @@ sudo pacman-key --lsign-key FF9A9ABE31532C296C2BC1135EE6DDED48885B95
 Then copy the command of the [latest release](https://github.com/Jumacbook/vivarium-omarchy/releases/latest). It looks like this one:
 
 ```bash
-sudo pacman -U "https://github.com/Jumacbook/vivarium-omarchy/releases/download/v1.0.0/vivarium-1.0.0-1-$(uname -m).pkg.tar.zst"
+sudo pacman -U "https://github.com/Jumacbook/vivarium-omarchy/releases/download/v1.0.1/vivarium-1.0.1-1-$(uname -m).pkg.tar.zst"
 vivarium
 ```
 

@@ -1,7 +1,7 @@
 # Maintainer: Jumacbook <33217498+Jumacbook@users.noreply.github.com>
 # Built by build.sh, next to this file: it makes the source archive from the working tree.
 pkgname=vivarium
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 _blood=0.0.25
 pkgdesc='A living wallpaper for Omarchy: a small ecosystem of creatures drawn as gel'

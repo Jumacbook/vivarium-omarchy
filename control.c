@@ -18,7 +18,7 @@
 Settings settings;
 // What a first launch gives. The panel shows a population of 80 %, a size of 60 % and colours of 55 %:
 // its 100 % are a crowd of .16 and 80 cells in the height of the screen.
-static const Settings USUAL = {.speed = 1, .species = 0x0f, .crowd = .8f * .16f, .tall = 80 / .6f, .mood = .55f, .shade = .73f, .rest_on_battery = true};
+static const Settings USUAL = {.speed = 1, .species = ALL_SPECIES, .crowd = .8f * .16f, .tall = 80 / .6f, .mood = .55f, .shade = .73f, .rest_on_battery = true};
 static const struct { const char *name; float *at; float least, most; bool whole; } NUMBERS[] = {
     {"speed", &settings.speed, .25f, 4, false}, {"crowd", &settings.crowd, .05f, .30f, false}, {"tall", &settings.tall, 45, 140, false},
     {"ground", &settings.ground, 0, 2, true},   {"tool", &settings.tool, 0, NUDGE, true},      {"scene", &settings.scene, 0, 2, true},

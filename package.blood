@@ -3,7 +3,7 @@
 /// The C files are the Linux parts. `build.sh` generates the Wayland protocols they include.
 Package {
     name: "vivarium"
-    version: "1.0.0"
+    version: "1.0.1"
     entry: "vivarium.main"
     ffi: Ffi {
         symbols: ["viv_*"]

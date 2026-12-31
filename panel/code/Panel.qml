@@ -39,7 +39,7 @@ Panel {
   property real mood: .5
   property real dim: 0
   property real shade: .73
-  property int species: 15           // one bit each
+  property int species: 4095         // one bit each
   property bool restOnBattery: true
   property int tab: 0
 
